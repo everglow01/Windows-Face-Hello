@@ -25,6 +25,44 @@ class LocalAccount:
     sid: str
 
 
+@dataclass(frozen=True)
+class LoginTarget:
+    account: LocalAccount
+    person_id: str
+    secret_id: str | None = None
+
+
+def account_for_sid(sid: str) -> LocalAccount | None:
+    try:
+        native = win32security.ConvertStringSidToSid(sid)
+        name, domain, kind = win32security.LookupAccountSid(None, native)
+        if kind != win32security.SidTypeUser or domain.casefold() != win32api.GetComputerName().casefold():
+            return None
+        account = local_account(name)
+    except (LinkError, OSError, pywintypes.error):
+        return None
+    return account if account.sid == sid else None
+
+
+def login_target(store: FaceStore, sid: str) -> LoginTarget | None:
+    account = account_for_sid(sid)
+    if account is None:
+        return None
+    for link in store.account_links:
+        if link.target_sid == sid:
+            return None if link.pending else LoginTarget(account, link.person_id, link.secret_id)
+        if link.owner_sid == sid:
+            return LoginTarget(account, link.person_id)
+    # An older, independent profile only has a SAM name. A shared profile or a
+    # reserved target name must never be reclaimed by a new account with that name.
+    name = account.name.casefold()
+    people = {p.person_id for p in store.list_profiles() if p.name.casefold() == name}
+    if len(people) != 1 or any(link.person_id in people or link.target_name.casefold() == name
+                               for link in store.account_links):
+        return None
+    return LoginTarget(account, people.pop())
+
+
 def local_account(name: str) -> LocalAccount:
     if not name or any(ch in name for ch in ("\\", "/", "\0")):
         raise LinkError("link_local_only")

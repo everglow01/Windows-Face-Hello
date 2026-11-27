@@ -43,6 +43,10 @@ _CATALOG: dict[str, dict[str, str]] = {
         "ambiguous_match": "身份不明确(与他人过于接近,差值 {margin:.3f} < {m:.2f})",
         "locked": "失败次数过多,已锁定,请用密码登录(剩余 {secs} 秒)",
         "incomplete": "未完成",
+        "target_mismatch": "无法确认是所选账户的本人",
+        "select_account": "请为此档案选择 Windows 账户，或使用密码或 PIN",
+        "account_unavailable": "所选账户没有可用的人脸档案",
+        "scan_expired": "扫描已失效，请重新刷脸",
         # --- 核心:服务(service.py,会回给磁贴显示)---
         "starting": "启动中…",
         "no_enrolled": "尚未录入任何人脸",
@@ -420,6 +424,10 @@ _CATALOG: dict[str, dict[str, str]] = {
         "ambiguous_match": "Ambiguous identity (too close to another person, margin {margin:.3f} < {m:.2f})",
         "locked": "Too many failed attempts, locked — sign in with password ({secs}s left)",
         "incomplete": "Not completed",
+        "target_mismatch": "Could not verify the selected account's identity",
+        "select_account": "Select a Windows account for this profile, or use your password or PIN",
+        "account_unavailable": "No face profile is available for the selected account",
+        "scan_expired": "Scan expired. Scan your face again.",
         # --- core: service (returned to the tile) ---
         "starting": "Starting…",
         "no_enrolled": "No face enrolled yet",

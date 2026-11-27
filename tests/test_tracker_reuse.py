@@ -73,5 +73,7 @@ def test_runner_injects_shared_tracker(tmp_path, monkeypatch):
     sentinel = object()
     r = _AuthRunner()
     r.tracker = sentinel
-    r._run(None, store)
+    store.save()
+    r.start(None, store)
+    r._thread.join(timeout=5)
     assert captured["tracker"] is sentinel

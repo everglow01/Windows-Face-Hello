@@ -32,6 +32,12 @@ _EMBEDDING_SIZE = 512
 _LOCAL_SID = re.compile(r"S-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}")
 
 
+def is_local_sid(value) -> bool:
+    if not isinstance(value, str) or not _LOCAL_SID.fullmatch(value):
+        return False
+    return all(str(int(part)) == part and int(part) <= 0xFFFFFFFF for part in value.split("-")[4:])
+
+
 @dataclass(frozen=True)
 class AccountLink:
     person_id: str
@@ -55,8 +61,8 @@ def _validate_links(raw, people: dict[str, str]) -> list[AccountLink]:
     links = []
     for item in raw:
         link = AccountLink(**item)
-        if (link.person_id not in people or not _LOCAL_SID.fullmatch(link.owner_sid)
-                or not _LOCAL_SID.fullmatch(link.target_sid) or type(link.pending) is not bool
+        if (link.person_id not in people or not is_local_sid(link.owner_sid)
+                or not is_local_sid(link.target_sid) or type(link.pending) is not bool
                 or not isinstance(link.target_name, str) or not link.target_name
                 or len(link.target_name) > 256 or "\0" in link.target_name
                 or not re.fullmatch(r"[0-9a-f]{32}", link.secret_id) or link.secret_id in secrets
@@ -242,17 +248,28 @@ class FaceStore:
 
     # ---- 持久化 ----
     def load(self) -> "FaceStore":
-        if self.path.exists():
+        try:
             blob = self.path.read_bytes()
-            if len(blob) > _MAX_STORE_BYTES:
-                raise ValueError("face store is too large")
-            self._data = _decode_data(_unprotect(blob))
-            self._revision = hashlib.sha256(blob).digest()
+        except FileNotFoundError:
+            if self._revision is not None:
+                self._data = {"settings": {}, "profiles": [], "account_links": []}
+                self._revision = None
+            return self
+        if len(blob) > _MAX_STORE_BYTES:
+            raise ValueError("face store is too large")
+        self._data = _decode_data(_unprotect(blob))
+        self._revision = hashlib.sha256(blob).digest()
         return self
 
     def save(self) -> None:
         with self._writer():
             self._write_data(self._data)
+
+    def is_current(self) -> bool:
+        try:
+            return hashlib.sha256(self.path.read_bytes()).digest() == self._revision
+        except FileNotFoundError:
+            return self._revision is None
 
     @contextmanager
     def _writer(self):
@@ -266,11 +283,7 @@ class FaceStore:
             else:
                 import fcntl
                 fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                revision = hashlib.sha256(self.path.read_bytes()).digest()
-            except FileNotFoundError:
-                revision = None
-            if revision != self._revision:
+            if not self.is_current():
                 raise OSError("Face store changed; reopen the console")
             yield  # Closing the handle releases the lock, including on process exit.
 

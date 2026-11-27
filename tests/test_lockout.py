@@ -1,8 +1,6 @@
 """_AuthRunner 失败锁定状态机:只对真生物特征拒绝计数,基础设施错误不锁死用户。
 
-monkeypatch 掉 authenticate_blocking(避免开摄像头),用未落盘的内存 store(load() 对
-缺失文件 no-op,不触 DPAPI)。计数逻辑直接同步调 _run,绕开线程不 flaky;锁定到期的
-放行路径才用 start() 起线程并 join 验证。
+用临时人脸库和模拟认证结果，通过 start / snapshot 检查真实线程的锁定状态。
 """
 from __future__ import annotations
 
@@ -21,18 +19,27 @@ def _bio_fail() -> AuthResult:
 def _store(tmp_path, **settings):
     s = make_store(tmp_path, **settings)
     s.add_profile("alice", unit_vec(1, 0))  # 非空,_run 才会真去认证
+    s.save()
     return s
+
+
+def _attempt(runner, store):
+    runner.start(None, store)
+    runner._thread.join(timeout=5)
+    result = runner.snapshot()
+    assert result["done"]
+    return result
 
 
 def test_lock_after_max_fails(tmp_path, monkeypatch):
     monkeypatch.setattr("face_hello.service.authenticate_blocking", lambda *a, **k: _bio_fail())
     store = _store(tmp_path, lockout_max_fails=3, lockout_seconds=30)
     r = _AuthRunner()
-    r._run(None, store)
-    r._run(None, store)
+    _attempt(r, store)
+    _attempt(r, store)
     assert r._fails == 2
     assert r._locked_until == 0.0  # 还没锁
-    r._run(None, store)            # 第 3 次达阈值
+    _attempt(r, store)            # 第 3 次达阈值
     assert r._fails == 0           # 锁定时清零
     assert r._locked_until > time.monotonic()
 
@@ -42,10 +49,10 @@ def test_success_resets_fail_count(tmp_path, monkeypatch):
     monkeypatch.setattr("face_hello.service.authenticate_blocking", lambda *a, **k: results.pop(0))
     store = _store(tmp_path, lockout_max_fails=5, lockout_seconds=30)
     r = _AuthRunner()
-    r._run(None, store)
-    r._run(None, store)
+    _attempt(r, store)
+    _attempt(r, store)
     assert r._fails == 2
-    r._run(None, store)            # 成功
+    _attempt(r, store)            # 成功
     assert r._fails == 0
     assert r._locked_until == 0.0
 
@@ -59,7 +66,7 @@ def test_infra_error_not_counted(tmp_path, monkeypatch):
     store = _store(tmp_path, lockout_max_fails=3, lockout_seconds=30)
     r = _AuthRunner()
     for _ in range(5):
-        r._run(None, store)
+        _attempt(r, store)
     assert r._fails == 0
     assert r._locked_until == 0.0
 
@@ -69,7 +76,7 @@ def test_max_fails_zero_disables_lockout(tmp_path, monkeypatch):
     store = _store(tmp_path, lockout_max_fails=0, lockout_seconds=30)
     r = _AuthRunner()
     for _ in range(10):
-        r._run(None, store)
+        _attempt(r, store)
     assert r._fails == 0
     assert r._locked_until == 0.0
 
@@ -83,11 +90,8 @@ def test_start_rejects_while_locked(tmp_path, monkeypatch):
     store = _store(tmp_path, lockout_max_fails=3, lockout_seconds=30, language="zh")
     r = _AuthRunner()
     r._locked_until = time.monotonic() + 30
-    r.start(None, store)
-    assert r._done is True
-    assert r._result is not None and r._result.success is False
-    assert "已锁定" in r._instruction
-    assert r._thread is None  # 没起认证线程
+    result = _attempt(r, store)
+    assert result["success"] is False and "已锁定" in result["reason"]
 
 
 def test_start_runs_after_lock_expires(tmp_path, monkeypatch):
@@ -101,7 +105,5 @@ def test_start_runs_after_lock_expires(tmp_path, monkeypatch):
     store = _store(tmp_path, lockout_max_fails=3, lockout_seconds=30, language="zh")
     r = _AuthRunner()
     r._locked_until = time.monotonic() - 1  # 已过期
-    r.start(None, store)
-    assert r._thread is not None
-    r._thread.join(timeout=5)
+    _attempt(r, store)
     assert ran["n"] == 1  # 放行,真的去认证了

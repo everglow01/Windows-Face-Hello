@@ -6,7 +6,14 @@
                                    或 {"ok": false, "reason": "..."}
         （仅开发态:绕过失败锁定,正式部署(安装态)禁用;锁屏走 auth_start/auth_poll）
 
-密码不经过本服务——服务只回 {ok, user},由 CP 自己读 LSA Secret 提交。
+ping 的 capabilities 包含 account_scans 时，客户端可使用按账户扫描：
+  auth_start(target_sid) → {ok, target_sid, scan_id, done: false}
+  auth_poll(target_sid, scan_id) → 同一对标识、提示、done 和最终 success
+  auth_cancel(target_sid, scan_id) → 撤销该扫描。新的 start 同样会作废旧扫描。
+成功时 user 是所选账户的当前本机 SAM 名。只有附加账户返回 secret_id，
+对应 L$FaceHelloLink_<secret_id>。原账户使用 L$FaceHello_<user>。密码只由 CP 从 LSA 读取。
+客户端必须核对能力和响应标识；取消选中时丢弃本地结果，提交前再次核对磁贴 SID。
+按账户的成功结果在完成后 10 秒内仅可领取一次。旧 DLL 的无参数请求只允许独立档案。
 本模块既可在开发态前台运行,也由 LocalSystem Windows 服务宿主调用。
 管道 ACL 仅允许 SYSTEM 与 Administrators。
 
@@ -20,6 +27,8 @@ import math
 import sys
 import threading
 import time
+import uuid
+from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 
 import pywintypes
@@ -28,13 +37,14 @@ import win32file
 import win32pipe
 import win32security
 
-from . import config
+from . import account_links, config
 from .auth import AuthResult, authenticate_blocking
 from .detector import FaceDetector
 from .i18n import save_auth_scope_mirror, save_lang_mirror, t
-from .store import FaceStore
+from .store import FaceStore, is_local_sid
 
 _BUF = 65536
+_RESULT_TTL_S = 10
 # CreateNamedPipe openMode 标志:同名实例已存在则创建失败——用于抢注检测。
 FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
 
@@ -108,98 +118,158 @@ def _pipe_security():
     return _PIPE_SA
 
 
-class _AuthRunner:
-    """后台跑一次认证,主循环用 auth_poll 取实时活体提示和最终结果。
+@dataclass(eq=False)
+class _Scan:
+    store: FaceStore
+    target_sid: str | None
+    scan_id: str
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    instruction: str = ""
+    result: AuthResult | None = None
+    target: account_links.LoginTarget | None = None
+    finished_at: float = 0.0
 
-    CP 选中磁贴 → auth_start(立即返回)→ 反复 auth_poll
-    刷新锁屏提示文字,直到 done。摄像头由这个后台线程独占,主管道循环照常应答。
-    """
+    def identifiers(self) -> dict:
+        return {"target_sid": self.target_sid, "scan_id": self.scan_id} if self.target_sid else {}
+
+
+class _AuthRunner:
+    """One worker owns the camera and tracker. Only the newest selection can publish a result."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._instruction = ""
-        self._done = False
-        self._result: AuthResult | None = None
-        self._fails = 0            # 连续生物特征失败次数
-        self._locked_until = 0.0   # time.monotonic();在此之前拒绝认证
-        self.tracker = None        # serve() 预热后注入的长寿命共享 FaceMeshTracker(跨多次解锁复用)
+        self._busy = False
+        self._active: _Scan | None = None
+        self._fails = 0
+        self._locked_until = 0.0
+        self.tracker = None
 
-    @property
-    def _running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
-
-    def start(self, detector: FaceDetector, store: FaceStore) -> None:
-        settings = store.get_settings()
-        lang = settings.get("language", "zh")
-        max_fails = settings.get("lockout_max_fails", 5)
+    def start(self, detector: FaceDetector, store: FaceStore, target_sid: str | None = None) -> dict:
         with self._lock:
-            if self._running:
-                return  # 已有一次在跑,忽略重复 start
-            now = time.monotonic()
-            if max_fails > 0 and now < self._locked_until:
-                # 锁定中:不开摄像头,直接回锁定结果,让锁屏提示走密码。
-                remaining = int(math.ceil(self._locked_until - now))
-                self._instruction = t("locked", lang, secs=remaining)
-                self._result = AuthResult(False, t("locked", lang, secs=remaining))
-                self._done = True
-                _log.warning("锁定中,拒绝认证请求(剩余 %ds)", remaining)
-                return
-            self._instruction = t("starting", lang)
-            self._done = False
-            self._result = None
-            self._thread = threading.Thread(
-                target=self._run, args=(detector, store), daemon=True
-            )
-            self._thread.start()
+            old = self._active
+            if old and target_sid is None and old.target_sid is None and old.result is None:
+                return {"ok": True, "done": False}  # Existing DLL retries start without an ID.
+            if old:
+                old.cancelled.set()
+            scan = _Scan(FaceStore(store.path), target_sid, uuid.uuid4().hex)
+            scan.instruction = t("starting", store.get_settings()["language"])
+            self._active = scan
+            if not self._busy:
+                self._busy = True
+                self._thread = threading.Thread(target=self._run, args=(detector,), daemon=True)
+                try:
+                    self._thread.start()
+                except RuntimeError:
+                    self._busy = False
+                    self._active = None
+                    raise
+            return {"ok": True, "done": False, **scan.identifiers()}
 
-    def _run(self, detector: FaceDetector, store: FaceStore) -> None:
-        def on_instr(s: str) -> None:
+    def _run(self, detector: FaceDetector) -> None:
+        while True:
             with self._lock:
-                self._instruction = s
-
-        try:
-            store.load()
-            if store.is_empty():
-                result = AuthResult(False, t("no_enrolled", store.get_settings().get("language", "zh")))
-            else:
-                result = authenticate_blocking(detector, store, on_instruction=on_instr, tracker=self.tracker)
-        except Exception as e:  # noqa: BLE001
-            result = AuthResult(False, f"认证异常: {e}")
-            _log.exception("认证线程异常")
-        settings = store.get_settings()
-        max_fails = settings.get("lockout_max_fails", 5)
-        lock_secs = settings.get("lockout_seconds", 30)
-        with self._lock:
-            self._result = result
-            self._done = True
-            # 只对真生物特征拒绝计数;成功清零,达阈值则进入冷却。
-            if result.success:
-                self._fails = 0
-            elif result.biometric and max_fails > 0:
-                self._fails += 1
-                if self._fails >= max_fails:
-                    self._locked_until = time.monotonic() + lock_secs
-                    self._fails = 0
-                    _log.warning("连续生物识别失败达 %d 次,锁定 %ds", max_fails, lock_secs)
-        if result.success:
-            _log.info("认证通过 user=%s similarity=%.4f", result.name, result.similarity)
-        else:
-            _log.info("认证拒绝: %s", result.reason)
-
-    def snapshot(self) -> dict:
-        with self._lock:
-            resp = {"ok": True, "done": self._done, "instruction": self._instruction}
-            if self._done and self._result is not None:
-                r = self._result
-                resp["success"] = r.success
-                if r.success:
-                    resp["user"] = r.name
-                    resp["similarity"] = round(r.similarity, 4)
+                scan = self._active
+                if scan is None or scan.result is not None:
+                    self._busy = False
+                    return
+            try:
+                result = self._recognize(detector, scan)
+            except Exception as e:  # Camera, account lookup, or unreadable store.
+                _log.exception("认证线程异常")
+                result = AuthResult(False, f"认证异常: {e}")
+            settings = scan.store.get_settings()
+            with self._lock:
+                if self._active is scan:
+                    scan.result = result
+                    scan.finished_at = time.monotonic()
+                    if result.success:
+                        self._fails = 0
+                # A real rejection still counts if a switch races its completion.
+                if not result.success and result.biometric and settings["lockout_max_fails"] > 0:
+                    self._fails += 1
+                    if self._fails >= settings["lockout_max_fails"]:
+                        self._locked_until = time.monotonic() + settings["lockout_seconds"]
+                        self._fails = 0
+                        _log.warning("连续生物识别失败，锁定 %ds", settings["lockout_seconds"])
+            if not scan.cancelled.is_set():
+                if result.success:
+                    _log.info("认证通过 user=%s similarity=%.4f", result.name, result.similarity)
                 else:
-                    resp["reason"] = r.reason
+                    _log.info("认证拒绝: %s", result.reason)
+
+    def _recognize(self, detector, scan: _Scan) -> AuthResult:
+        store = scan.store.load()
+        settings = store.get_settings()
+        lang = settings["language"]
+        remaining = math.ceil(self._locked_until - time.monotonic())
+        if settings["lockout_max_fails"] > 0 and remaining > 0:
+            return AuthResult(False, t("locked", lang, secs=remaining))
+        if store.is_empty():
+            return AuthResult(False, t("no_enrolled", lang))
+        if scan.target_sid:
+            scan.target = account_links.login_target(store, scan.target_sid)
+            if scan.target is None:
+                return AuthResult(False, t("account_unavailable", lang))
+
+        def on_instruction(message: str):
+            with self._lock:
+                scan.instruction = message
+
+        result = authenticate_blocking(
+            detector, store, on_instruction=on_instruction, tracker=self.tracker,
+            target_person_id=scan.target.person_id if scan.target else None, cancelled=scan.cancelled,
+        )
+        if result.success:
+            if scan.target:
+                if result.person_id != scan.target.person_id:
+                    return AuthResult(False, t("target_mismatch", lang), biometric=True)
+                result.name = scan.target.account.name
+            elif store.account_links and (not result.person_id or any(
+                    link.person_id == result.person_id for link in store.account_links)):
+                return AuthResult(False, t("select_account", lang))
+        return result
+
+    def snapshot(self, target_sid=None, scan_id=None, *, cancel=False) -> dict:
+        with self._lock:
+            scan = self._active
+            if scan is None and target_sid is None:
+                return {"ok": True, "done": False, "instruction": ""}
+            if (scan is None or scan.target_sid != target_sid
+                    or (target_sid is not None and scan.scan_id != scan_id)):
+                return _invalid_scan()
+            identifiers = scan.identifiers()
+            if cancel:
+                scan.cancelled.set()
+                self._active = None
+                return {"ok": True, **identifiers}
+            result = scan.result
+            resp = {"ok": True, "done": result is not None, "instruction": scan.instruction, **identifiers}
+            if result is None:
+                return resp
+            resp["instruction"] = result.reason
+            if target_sid is not None:
+                self._active = None  # A scoped completion can be collected exactly once.
+            if not result.success:
+                return {**resp, "success": False, "reason": result.reason}
+            try:
+                current = scan.store.is_current()
+                if scan.target:
+                    current = (current and time.monotonic() - scan.finished_at <= _RESULT_TTL_S
+                               and account_links.account_for_sid(target_sid) == scan.target.account)
+            except OSError:
+                current = False
+            if not current:
+                expired = t("scan_expired", scan.store.get_settings()["language"])
+                return {**resp, "success": False, "instruction": expired, "reason": expired}
+            resp.update(success=True, similarity=round(result.similarity, 4), user=result.name)
+            if scan.target and scan.target.secret_id:
+                resp["secret_id"] = scan.target.secret_id
             return resp
 
+
+def _invalid_scan() -> dict:
+    return {"ok": False, "done": True, "success": False, "reason": "Invalid or inactive scan"}
 
 _runner = _AuthRunner()
 
@@ -240,18 +310,21 @@ def _handle(req: dict, detector: FaceDetector, store: FaceStore) -> dict:
     if cmd == "ping":
         from .version import display_version
 
-        users = list(dict.fromkeys(p.name for p in store.list_profiles()))
+        users = list(dict.fromkeys(p.name for p in store.load().list_profiles()))
         return {
             "ok": True,
             "ready": True,
             "users": users,
             "version": display_version(),
             "protocol": 1,
+            "capabilities": ["account_scans"],
         }
     if cmd == "authenticate":  # 同步认证:开发/自测路径,绕过失败锁定计数,故仅开发态可用
         if config.IS_INSTALLED:  # 生产态只暴露 ping + auth_start/auth_poll(后者强制锁定),收掉这个无限认证口
             _log.warning("生产态拒绝 authenticate 命令(绕过锁定的开发口已禁用)")
             return {"ok": False, "reason": "authenticate disabled in production"}
+        if req.keys() != {"cmd"}:
+            return _invalid_scan()
         store.load()  # 取最新人脸库
         if store.is_empty():
             _log.info("认证拒绝:尚未录入任何人脸")
@@ -265,10 +338,18 @@ def _handle(req: dict, detector: FaceDetector, store: FaceStore) -> dict:
         _log.info("认证拒绝: %s", result.reason)
         return {"ok": False, "reason": result.reason}
     if cmd == "auth_start":
-        _runner.start(detector, store)
-        return {"ok": True, "done": False}
-    if cmd == "auth_poll":
-        return _runner.snapshot()
+        if req.keys() == {"cmd"}:
+            return _runner.start(detector, store)
+        if req.keys() == {"cmd", "target_sid"} and is_local_sid(req["target_sid"]):
+            return _runner.start(detector, store, req["target_sid"])
+        return _invalid_scan()
+    if cmd in ("auth_poll", "auth_cancel"):
+        if cmd == "auth_poll" and req.keys() == {"cmd"}:
+            return _runner.snapshot()
+        if (req.keys() != {"cmd", "target_sid", "scan_id"} or not is_local_sid(req["target_sid"])
+                or not isinstance(req["scan_id"], str) or len(req["scan_id"]) != 32):
+            return _invalid_scan()
+        return _runner.snapshot(req["target_sid"], req["scan_id"], cancel=cmd == "auth_cancel")
     return {"ok": False, "reason": f"未知命令: {cmd}"}
 
 

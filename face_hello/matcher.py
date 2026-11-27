@@ -26,7 +26,7 @@ def best_match(probe: np.ndarray, gallery: list[np.ndarray]) -> tuple[int, float
 
 
 def best_match_with_margin(
-    probe: np.ndarray, gallery: list[np.ndarray], names: list[str]
+    probe: np.ndarray, gallery: list[np.ndarray], names: list[str], target: str | None = None,
 ) -> tuple[int, float, float]:
     """返回 (最相似索引, 相似度, margin)。
 
@@ -34,13 +34,17 @@ def best_match_with_margin(
     (无竞争者)时返回 inf,表示无歧义。多账户共用一个 gallery 时,用 margin 防错配——
     最佳与次佳贴得太近(<阈值)时应判为歧义、拒绝,而不是冒险解错账户。
 
-    names[i] 为 gallery[i] 对应的 profile 名,跨档比较(同名多模板不算竞争者)。
+    names[i] 为模板所属的人脸档案标识，同一人的多个模板不算竞争者。
+    指定 target 时只从该档案选候选模板，其他所有档案仍参与竞争分计算。
     gallery 为空返回 (-1, 0.0, 0.0)。
     """
     if not gallery:
         return -1, 0.0, 0.0
     sims = [cosine_similarity(probe, g) for g in gallery]
-    idx = int(np.argmax(sims))
+    candidates = (i for i, name in enumerate(names) if target is None or name == target)
+    idx = max(candidates, key=sims.__getitem__, default=-1)
+    if idx < 0:
+        return -1, 0.0, 0.0
     best = sims[idx]
     rivals = [s for i, s in enumerate(sims) if names[i] != names[idx]]
     margin = (best - max(rivals)) if rivals else float("inf")

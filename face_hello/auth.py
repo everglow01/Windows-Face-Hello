@@ -23,17 +23,20 @@ class AuthResult:
     # True = 真生物特征结果(匹配/不匹配/歧义/活体/未见人脸),计入失败锁定;
     # 基础设施错误(未录入、摄像头不可用、异常)为 False,不计数。
     biometric: bool = False
+    person_id: str | None = None
 
 
 class AuthSession:
     """一次认证:liveness -> recognize -> done。"""
 
-    def __init__(self, detector: FaceDetector, store: FaceStore, tracker: FaceMeshTracker | None = None):
+    def __init__(self, detector: FaceDetector, store: FaceStore, tracker: FaceMeshTracker | None = None,
+                 *, target_person_id: str | None = None):
         self.detector = detector
         self.settings = store.get_settings()
         self._lang = self.settings.get("language", "zh")
         self._gallery = store.embeddings()
         self._profiles = store.list_profiles()
+        self._target_person_id = target_person_id
         self.result: AuthResult | None = None
         # 识别内核计时累计(诊断:把反欺骗/提特征/比对从「活体+取帧+用户动作」里拆出来,单位秒)
         self.t_antispoof = 0.0  # 反欺骗 score()
@@ -117,9 +120,9 @@ class AuthSession:
             self._finish(AuthResult(False, t("no_face", self._lang), biometric=True))
             return
         face = max(faces, key=lambda f: f.area)
-        names = [p.name for p in self._profiles]
+        people = [p.person_id for p in self._profiles]
         _t = time.perf_counter()
-        idx, sim, margin = best_match_with_margin(face.embedding, self._gallery, names)
+        idx, sim, margin = best_match_with_margin(face.embedding, self._gallery, people, self._target_person_id)
         self.t_match += time.perf_counter() - _t
         thr = self.settings["match_threshold"]
         min_margin = self.settings.get("match_margin", 0.0)
@@ -127,13 +130,17 @@ class AuthSession:
             self._finish(
                 AuthResult(False, t("face_mismatch", self._lang, sim=sim, thr=thr), None, sim, biometric=True)
             )
+        elif self._target_person_id is not None and margin <= 0:
+            self._finish(AuthResult(False, t("target_mismatch", self._lang), None, sim, biometric=True))
         elif margin < min_margin:
             # 过了阈值但与「另一个人」贴得太近——多账户下宁可拒绝也不解错账户
             self._finish(
                 AuthResult(False, t("ambiguous_match", self._lang, margin=margin, m=min_margin), None, sim, biometric=True)
             )
         else:
-            self._finish(AuthResult(True, t("auth_pass", self._lang), names[idx], sim, biometric=True))
+            profile = self._profiles[idx]
+            self._finish(AuthResult(True, t("auth_pass", self._lang), profile.name, sim,
+                                    biometric=True, person_id=profile.person_id))
 
     def _antispoof_gate(self, frame_bgr) -> bool:
         """逐帧反欺骗门。返回 True=放行(判真 / fail-open),可进入识别;
@@ -186,6 +193,7 @@ class AuthSession:
 def authenticate_blocking(
     detector: FaceDetector, store: FaceStore, on_instruction=None, camera_timeout_s: float = 8.0,
     tracker: FaceMeshTracker | None = None,
+    *, target_person_id: str | None = None, cancelled=None,
 ) -> AuthResult:
     """无界面认证:开摄像头跑完整 liveness→识别,返回结果。
 
@@ -199,21 +207,30 @@ def authenticate_blocking(
     from .camera import Camera, camera_source
 
     log = logging.getLogger("facehello")
-    session = AuthSession(detector, store, tracker=tracker)
-    last = None
     cam = Camera(camera_source(store.get_settings()))
+    session = AuthSession(detector, store, tracker=tracker, target_person_id=target_person_id)
+    last = None
     _t0 = time.perf_counter()
-    cam.open(timeout_s=camera_timeout_s)
-    _t_cam = time.perf_counter()
-    log.info("[计时] 解锁:摄像头打开 %.2fs", _t_cam - _t0)
     try:
+        if cancelled is not None and cancelled.is_set():
+            return AuthResult(False, t("incomplete", session._lang))
+        cam.open(timeout_s=camera_timeout_s)
+        _t_cam = time.perf_counter()
+        log.info("[计时] 解锁:摄像头打开 %.2fs", _t_cam - _t0)
         while not session.done:
-            session.feed(cam.read())
-            if on_instruction is not None and session.instruction != last:
+            if cancelled is not None and cancelled.is_set():
+                break
+            frame = cam.read()
+            if cancelled is not None and cancelled.is_set():
+                break
+            session.feed(frame)
+            if not session.done and on_instruction is not None and session.instruction != last:
                 last = session.instruction
                 on_instruction(session.instruction)
     finally:
         cam.release()
+        if not session.done:
+            session._finish(AuthResult(False, t("incomplete", session._lang)))
     _recog_wall = time.perf_counter() - _t_cam
     _kernel = session.t_antispoof + session.t_detect + session.t_match
     log.info(
