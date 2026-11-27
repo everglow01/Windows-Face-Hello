@@ -30,9 +30,13 @@ def _key(username: str) -> str:
 
 def store_password(username: str, password: str) -> None:
     """写入密码(需管理员)。"""
+    _write_secret(_key(username), password)
+
+
+def _write_secret(key: str, password: str | None) -> None:
     pol = win32security.LsaOpenPolicy(None, win32security.POLICY_CREATE_SECRET)
     try:
-        win32security.LsaStorePrivateData(pol, _key(username), password)
+        win32security.LsaStorePrivateData(pol, key, password)
     finally:
         win32security.LsaClose(pol)
 
@@ -55,8 +59,13 @@ def retrieve_password(username: str) -> str | None:
 
 def clear_password(username: str) -> None:
     """删除密码(写 None 即删除;需管理员)。"""
-    pol = win32security.LsaOpenPolicy(None, win32security.POLICY_CREATE_SECRET)
+    _write_secret(_key(username), None)
+
+
+def write_link_password(secret_id: str, password: str | None) -> None:
+    """独立命名空间，解除关联不会覆盖或删除旧版按账户名保存的凭据。"""
     try:
-        win32security.LsaStorePrivateData(pol, _key(username), None)
-    finally:
-        win32security.LsaClose(pol)
+        _write_secret("L$FaceHelloLink_" + secret_id, password)
+    except win32security.error as exc:
+        if password is not None or exc.winerror != 2:  # ERROR_FILE_NOT_FOUND
+            raise

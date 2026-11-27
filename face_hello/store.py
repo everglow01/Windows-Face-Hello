@@ -7,24 +7,68 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import io
 import json
 import math
 import os
 import pickle
+import re
 import tempfile
-from dataclasses import dataclass
+import uuid
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 
 from . import config
-from .platform_backend import protect as _protect, unprotect as _unprotect
+from .platform_backend import lookup_local_user, protect as _protect, unprotect as _unprotect
 
 _FORMAT_MAGIC = b"FACEHELLO2\n"
 _MAX_STORE_BYTES = 16 * 1024 * 1024
 _MAX_PROFILES = 1000
 _EMBEDDING_SIZE = 512
+_LOCAL_SID = re.compile(r"S-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}")
+
+
+@dataclass(frozen=True)
+class AccountLink:
+    person_id: str
+    owner_sid: str
+    target_sid: str
+    target_name: str
+    secret_id: str  # Unique to this binding, including across dev and installed stores.
+    pending: bool  # A pending secret may need cleanup. It never authorizes login.
+
+
+def _legacy_person_id(name: str) -> str:
+    return uuid.uuid5(uuid.NAMESPACE_URL, "FaceHello/profile/" + name).hex
+
+
+def _validate_links(raw, people: dict[str, str]) -> list[AccountLink]:
+    if not isinstance(raw, list) or len(raw) > _MAX_PROFILES:
+        raise ValueError("invalid account links")
+    owners = {}
+    targets = set()
+    secrets = set()
+    links = []
+    for item in raw:
+        link = AccountLink(**item)
+        if (link.person_id not in people or not _LOCAL_SID.fullmatch(link.owner_sid)
+                or not _LOCAL_SID.fullmatch(link.target_sid) or type(link.pending) is not bool
+                or not isinstance(link.target_name, str) or not link.target_name
+                or len(link.target_name) > 256 or "\0" in link.target_name
+                or not re.fullmatch(r"[0-9a-f]{32}", link.secret_id) or link.secret_id in secrets
+                or link.target_sid in targets
+                or owners.setdefault(link.owner_sid, link.person_id) != link.person_id):
+            raise ValueError("invalid account link")
+        targets.add(link.target_sid)
+        secrets.add(link.secret_id)
+        links.append(link)
+    if targets.intersection(owners) or len(set(owners.values())) != len(owners):
+        raise ValueError("conflicting account links")
+    return links
 
 _LEGACY_GLOBALS = {
     ("datetime", "date"): _dt.date,
@@ -81,12 +125,19 @@ def _normalize_data(data) -> dict:
         if isinstance(key, str) and _valid_setting(key, value)
     }
     clean_profiles = []
+    people = {}
+    names = {}
     for profile in profiles:
         if not isinstance(profile, dict):
             raise ValueError("invalid face profile")
         name = profile.get("name")
         if not isinstance(name, str) or not name or len(name) > 256 or "\0" in name:
             raise ValueError("invalid profile name")
+        person_id = profile.get("person_id") or _legacy_person_id(name)
+        if (not isinstance(person_id, str) or not re.fullmatch(r"[0-9a-f]{32}", person_id)
+                or people.setdefault(person_id, name) != name
+                or names.setdefault(name, person_id) != person_id):
+            raise ValueError("invalid profile identity")
         raw_embedding = profile.get("embedding")
         embedding = np.asarray(raw_embedding)
         if embedding.dtype.kind not in "fiu" or embedding.shape != (_EMBEDDING_SIZE,):
@@ -112,19 +163,23 @@ def _normalize_data(data) -> dict:
         clean_profiles.append(
             {
                 "name": name,
+                "person_id": person_id,
                 "embedding": embedding,
                 "enroll_date": enroll_date,
                 "renew_days": renew_days,
                 "label": _clean_label(label),
             }
         )
-    return {"settings": clean_settings, "profiles": clean_profiles}
+    links = _validate_links(data.get("account_links", []), people)
+    return {"settings": clean_settings, "profiles": clean_profiles, "account_links": links}
 
 
 def _encode_data(data: dict) -> bytes:
-    normalized = _normalize_data(data)
+    normalized = _normalize_data({**data, "account_links": [asdict(link) for link in data["account_links"]]})
     serializable = {
-        "schema_version": 2,
+        # An old writer must refuse a store containing bindings it cannot preserve.
+        "schema_version": 3 if normalized["account_links"] else 2,
+        "account_links": [asdict(link) for link in normalized["account_links"]],
         "settings": normalized["settings"],
         "profiles": [
             {
@@ -146,8 +201,10 @@ def _decode_data(raw: bytes) -> dict:
         data = json.loads(raw[len(_FORMAT_MAGIC):].decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("invalid face store root")
-        if data.get("schema_version") != 2:
+        if data.get("schema_version") not in (2, 3):
             raise ValueError("unsupported face store version")
+        if data["schema_version"] == 3 and not data.get("account_links"):
+            raise ValueError("missing account links")
     else:
         data = _LegacyUnpickler(io.BytesIO(raw)).load()
     return _normalize_data(data)
@@ -160,6 +217,7 @@ class Profile:
     enroll_date: _dt.date
     renewal_interval_days: int
     label: str = ""
+    person_id: str = ""
 
     @property
     def recommended_renewal_date(self) -> _dt.date:
@@ -179,7 +237,8 @@ class FaceStore:
 
     def __init__(self, path: Path = config.FACE_STORE):
         self.path = path
-        self._data: dict = {"settings": {}, "profiles": []}
+        self._data: dict = {"settings": {}, "profiles": [], "account_links": []}
+        self._revision: bytes | None = None
 
     # ---- 持久化 ----
     def load(self) -> "FaceStore":
@@ -188,11 +247,35 @@ class FaceStore:
             if len(blob) > _MAX_STORE_BYTES:
                 raise ValueError("face store is too large")
             self._data = _decode_data(_unprotect(blob))
+            self._revision = hashlib.sha256(blob).digest()
         return self
 
     def save(self) -> None:
+        with self._writer():
+            self._write_data(self._data)
+
+    @contextmanager
+    def _writer(self):
+        """Serialize writers across Windows sessions, including the two LSA checkpoints."""
         config.ensure_dirs()
-        blob = _protect(_encode_data(self._data))
+        with self.path.with_suffix(self.path.suffix + ".lock").open("a+b") as lock:
+            lock.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                revision = hashlib.sha256(self.path.read_bytes()).digest()
+            except FileNotFoundError:
+                revision = None
+            if revision != self._revision:
+                raise OSError("Face store changed; reopen the console")
+            yield  # Closing the handle releases the lock, including on process exit.
+
+    def _write_data(self, data: dict) -> None:
+        blob = _protect(_encode_data(data))
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
         )
@@ -203,9 +286,52 @@ class FaceStore:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self.path)
+            self._revision = hashlib.sha256(blob).digest()
+            self._data = data
         finally:
             if tmp.exists():
                 tmp.unlink()
+
+    @property
+    def account_links(self) -> tuple[AccountLink, ...]:
+        return tuple(self._data["account_links"])
+
+    @contextmanager
+    def edit_profiles(self):
+        with self._writer():
+            previous = self._data
+            self._data = {**previous, "profiles": [p.copy() for p in previous["profiles"]]}
+            try:
+                yield
+                self._write_data(self._data)
+            except Exception:
+                self._data = previous
+                raise
+
+    @contextmanager
+    def edit_links(self):
+        """Publish each binding checkpoint only after the atomic file replacement succeeds."""
+        def persist(links):
+            self._write_data({**self._data, "account_links": list(links)})
+
+        with self._writer():
+            yield persist
+
+    def profile_protected(self, name: str) -> bool:
+        if not self.account_links:
+            return False
+        folded = name.casefold()
+        people = {p["person_id"] for p in self._data["profiles"] if p["name"].casefold() == folded}
+        if any(link.person_id in people or link.target_name.casefold() == folded
+               for link in self.account_links):
+            return True
+        try:
+            account = lookup_local_user(name)
+        except OSError:
+            return True  # Cannot exclude a renamed linked account.
+        return account is not None and any(
+            account[1] in (link.owner_sid, link.target_sid) for link in self.account_links
+        )
 
     # ---- 设置 ----
     def get_settings(self) -> dict:
@@ -226,6 +352,10 @@ class FaceStore:
                     replace: bool = True, label: str = "") -> None:
         """replace=True(默认):同名覆盖(重新录入 / 定期换脸)。
         replace=False:同名追加一条模板(补录角度),超过 max_templates_per_name 按 FIFO 丢最早。"""
+        if self.profile_protected(name):
+            raise ValueError("unlink accounts before changing face templates")
+        person_id = next((p.get("person_id") or _legacy_person_id(name)
+                          for p in self._data["profiles"] if p["name"] == name), None)
         if renew_days is None:
             renew_days = self.get_settings()["renew_days"]
         if replace:
@@ -233,6 +363,7 @@ class FaceStore:
         self._data["profiles"].append(
             {
                 "name": name,
+                "person_id": person_id or uuid.uuid4().hex,
                 "embedding": np.asarray(embedding, dtype=np.float32),
                 "enroll_date": _dt.date.today(),
                 "renew_days": int(renew_days),
@@ -257,6 +388,8 @@ class FaceStore:
         self._data["profiles"] = kept
 
     def remove_profile(self, name: str) -> None:
+        if self.profile_protected(name):
+            raise ValueError("unlink accounts before changing face templates")
         self._data["profiles"] = [p for p in self._data["profiles"] if p["name"] != name]
 
     def remove_template(self, name: str, index: int) -> None:
@@ -264,6 +397,8 @@ class FaceStore:
 
         删到该名最后一条 → 该用户自然从库中消失(等同未录入)。
         """
+        if self.profile_protected(name):
+            raise ValueError("unlink accounts before changing face templates")
         positions = [i for i, p in enumerate(self._data["profiles"]) if p["name"] == name]
         if 0 <= index < len(positions):
             del self._data["profiles"][positions[index]]
@@ -282,6 +417,7 @@ class FaceStore:
                 enroll_date=p["enroll_date"],
                 renewal_interval_days=p["renew_days"],
                 label=_clean_label(p.get("label", "")),
+                person_id=p.get("person_id") or _legacy_person_id(p["name"]),
             )
             for p in self._data["profiles"]
         ]

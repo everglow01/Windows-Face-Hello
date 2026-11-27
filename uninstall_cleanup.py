@@ -23,14 +23,24 @@ from face_hello.store import FaceStore  # noqa: E402
 
 def main() -> int:
     names: set[str] = set()
+    links = ()
     try:
-        names = {p.name for p in FaceStore().load().list_profiles()}
+        store = FaceStore().load()
+        names = {p.name for p in store.list_profiles()}
+        links = store.account_links
+        names.update(link.target_name for link in links)
     except Exception as e:  # noqa: BLE001 读不到也继续清当前用户
         print(f"读人脸库失败(忽略): {e}")
     try:
         names.add(cred_vault.current_user())  # 兜底:当前用户也清一遍
     except Exception:  # noqa: BLE001
         pass
+
+    for link in links:
+        try:
+            cred_vault.write_link_password(link.secret_id, None)
+        except Exception as e:  # noqa: BLE001 continue with the remaining secrets
+            print(f"清除关联凭据失败 {link.target_name}: {e}")
 
     for name in names:
         try:

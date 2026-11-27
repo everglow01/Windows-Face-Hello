@@ -85,3 +85,23 @@ def current_user() -> str:
     import getpass
 
     return getpass.getuser()
+
+
+def lookup_local_user(name: str) -> tuple[str, str] | None:
+    """Return the canonical SAM name and SID on this computer, including after a rename."""
+    if not IS_WINDOWS or not name or any(ch in name for ch in ("\\", "/", "\0")):
+        return None
+    import win32api
+    import win32security
+
+    computer = win32api.GetComputerName()
+    try:
+        sid, _, _ = win32security.LookupAccountName(None, computer + "\\" + name)
+        sam, domain, kind = win32security.LookupAccountSid(None, sid)
+    except win32security.error as exc:
+        if exc.winerror == 1332:  # ERROR_NONE_MAPPED
+            return None
+        raise OSError("local account lookup failed") from exc
+    if domain.casefold() != computer.casefold() or kind != win32security.SidTypeUser:
+        return None
+    return sam, win32security.ConvertSidToStringSid(sid)

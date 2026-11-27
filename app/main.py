@@ -60,6 +60,7 @@ from app.workers import (
     WarmupWorker,
 )
 from app.dialogs import HotkeyDialog, TemplateLabelDialog, hotkey_text as _hotkey_text
+from app.account_dialog import AccountDialog
 from app.theme import (
     DANGER,
     ON_ACCENT,
@@ -92,6 +93,7 @@ from face_hello.diagnostics import (
     status_label,
 )
 from face_hello import config, cred_vault, probes
+from face_hello.account_links import console_account_name
 from face_hello.auth import AuthResult
 from face_hello.camera import CameraSource, CameraSourceError, camera_source, describe_source
 from face_hello.detector import FaceDetector
@@ -556,6 +558,16 @@ def _configure_profile_table(table: QTableWidget) -> None:
     table.setTextElideMode(Qt.TextElideMode.ElideRight)
 
 
+def _save_profile_edit(parent, store, operation, *args, **kwargs) -> bool:
+    try:
+        with store.edit_profiles():
+            operation(*args, **kwargs)
+    except Exception:
+        QMessageBox.warning(parent, tr("failed_title"), tr("profile_save_failed"))
+        return False
+    return True
+
+
 class EnrollTab(QWidget):
     def __init__(self, detector: FaceDetector, store: FaceStore):
         super().__init__()
@@ -566,7 +578,7 @@ class EnrollTab(QWidget):
 
         self.name_edit = QLineEdit()
         # 预填当前 Windows 账户名:档案名必须等于该账户名,锁屏刷脸才能对上 LSA 密码 + KERB
-        self.name_edit.setText(cred_vault.current_user())
+        self.name_edit.setText(console_account_name())
         self.name_edit.setPlaceholderText(tr("win_account_name"))
         self.name_edit.setAccessibleName(tr("win_account_name"))
         self.start_btn = QPushButton(tr("start_enroll"))
@@ -602,6 +614,8 @@ class EnrollTab(QWidget):
         self.manage_btn = QPushButton(tr("manage_templates"))  # 删该用户下单条补录模板
         self.manage_btn.setEnabled(False)
         self.manage_btn.clicked.connect(self._manage_templates)
+        self.links_btn = QPushButton(tr("linked_accounts"))
+        self.links_btn.clicked.connect(self._manage_links)
         content = QWidget()
         content.setObjectName("consolePage")
         layout = QVBoxLayout(content)
@@ -640,6 +654,7 @@ class EnrollTab(QWidget):
         layout.addWidget(self.empty_users)
         actions = QHBoxLayout()
         actions.addWidget(self.manage_btn)
+        actions.addWidget(self.links_btn)
         actions.addWidget(self.del_btn)
         actions.addStretch()
         layout.addLayout(actions)
@@ -672,6 +687,9 @@ class EnrollTab(QWidget):
         if not name:
             QMessageBox.warning(self, tr("tip"), tr("enter_username"))
             return
+        if self.store.profile_protected(name):
+            QMessageBox.warning(self, tr("tip"), tr("link_protected"))
+            return
         s = self.store.get_settings()
         source = _resolve_camera_source(self, s)
         if source is None:
@@ -701,9 +719,10 @@ class EnrollTab(QWidget):
         name = self.name_edit.text().strip()
         default_label = tr("label_side") if self._append else tr("label_front")
         label = TemplateLabelDialog.prompt(self, default_label)
-        self.store.add_profile(name, embedding, replace=not self._append, label=label or "")
-        self.store.save()
         self._set_capturing(False)
+        if not _save_profile_edit(self, self.store, self.store.add_profile, name, embedding,
+                                  replace=not self._append, label=label or ""):
+            return
         self.refresh()  # 录入完即时刷新本页用户表
         if self._append:
             n = sum(1 for p in self.store.list_profiles() if p.name == name)
@@ -738,6 +757,7 @@ class EnrollTab(QWidget):
         self.empty_users.setVisible(not has_profiles)
         self.del_btn.setVisible(has_profiles)
         self.manage_btn.setVisible(has_profiles)
+        self.links_btn.setVisible(has_profiles)
         self._profile_names = set(groups)
         self._update_enroll_actions()
         self._update_profile_actions()
@@ -746,15 +766,24 @@ class EnrollTab(QWidget):
         selected = self.table.currentRow() >= 0
         self.del_btn.setEnabled(selected)
         self.manage_btn.setEnabled(selected)
+        self.links_btn.setEnabled(selected)
+
+    def _manage_links(self) -> None:
+        row = self.table.currentRow()
+        if row >= 0:
+            name = self.table.item(row, 0).text()
+            AccountDialog(self.store, name, _is_admin(), self).exec()
 
     def _delete_selected(self) -> None:
         row = self.table.currentRow()
         if row < 0:
             return
         name = self.table.item(row, 0).text()
+        if self.store.profile_protected(name):
+            QMessageBox.warning(self, tr("tip"), tr("link_protected"))
+            return
         if QMessageBox.question(self, tr("confirm_title"), tr("delete_user_q", name=name)) == QMessageBox.Yes:
-            self.store.remove_profile(name)
-            self.store.save()
+            _save_profile_edit(self, self.store, self.store.remove_profile, name)
             self.refresh()
 
     def _manage_templates(self) -> None:
@@ -838,8 +867,7 @@ class TemplateManagerDialog(QDialog):
         label = TemplateLabelDialog.prompt(self, ps[row].label)
         if label is None:
             return
-        self.store.set_template_label(self.name, row, label)
-        self.store.save()
+        _save_profile_edit(self, self.store, self.store.set_template_label, self.name, row, label)
         self._load()
 
     def _delete(self) -> None:
@@ -848,12 +876,14 @@ class TemplateManagerDialog(QDialog):
             QMessageBox.warning(self, tr("tip"), tr("select_template"))
             return
         n = row + 1
+        if self.store.profile_protected(self.name):
+            QMessageBox.warning(self, tr("tip"), tr("link_protected"))
+            return
         last = len(self._templates()) == 1
         key = "delete_last_template_q" if last else "delete_template_q"
         if QMessageBox.question(self, tr("confirm_title"), tr(key, name=self.name, n=n)) != QMessageBox.Yes:
             return
-        self.store.remove_template(self.name, row)  # row == 第 n 条的 0-based 序号
-        self.store.save()
+        _save_profile_edit(self, self.store, self.store.remove_template, self.name, row)
         self._load()
 
 
@@ -1561,7 +1591,7 @@ class ServiceTab(QWidget):
     def __init__(self, store: FaceStore):
         super().__init__()
         self.store = store
-        self.user = cred_vault.current_user()
+        self.user = console_account_name()
         self.is_admin = _is_admin()
         self.diag_worker: DiagnosticsWorker | None = None
         self.diag_report: DiagnosticReport | None = None
@@ -2148,8 +2178,17 @@ class MainWindow(QWidget):
 
     def _on_lang_changed(self) -> None:
         lang = self.lang_combo.currentData()
+        previous = self.store.get_settings()["language"]
         self.store.update_settings(language=lang)
-        self.store.save()
+        try:
+            self.store.save()
+        except Exception:
+            self.store.update_settings(language=previous)
+            self.lang_combo.blockSignals(True)
+            self.lang_combo.setCurrentIndex(self.lang_combo.findData(previous))
+            self.lang_combo.blockSignals(False)
+            QMessageBox.warning(self, tr("failed_title"), tr("settings_save_failed"))
+            return
         save_lang_mirror(lang)  # 锁屏磁贴(C++ CP)据此切换;尽力而为
         # 双语提示:切换后当前进程仍是旧语言,故消息固定双语,两种用户都读得懂
         QMessageBox.information(
