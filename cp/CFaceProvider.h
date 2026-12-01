@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <credentialprovider.h>
 #include "CFaceCredential.h"
+#include <vector>
 
 // LogonUI 未公开的显示状态回调。未收到有效的封面切换时，仍可手动按箭头。
 MIDL_INTERFACE("A09BCC29-D779-4513-BB59-B4DB5D82D2B6")
@@ -19,10 +20,15 @@ public:
     ULONG Release();
     void Advise(ICredentialProviderEvents* events, UINT_PTR context);
     void UnAdvise();
-    void Signal();
-    void Clear();
+    ULONGLONG Select(CFaceCredential* tile, bool renew = false);
+    void Deselect(CFaceCredential* tile);
+    bool IsCurrent(CFaceCredential* tile, ULONGLONG epoch);
+    void Signal(CFaceCredential* tile, ULONGLONG epoch);
+    void Clear(CFaceCredential* tile, ULONGLONG epoch);
     bool IsRequested();
-    bool IsNotifying();
+    bool IsNotifying(CFaceCredential* tile, ULONGLONG epoch);
+    bool ClaimScanStart(bool automatic);
+    void ResetScanStart();
     void Deactivate();
 
 private:
@@ -34,11 +40,15 @@ private:
     UINT_PTR _context;
     volatile LONG _active;
     volatile LONG _requested;
-    volatile LONG _notifying = 0;
+    volatile LONG _scanStarted = 0;  // Shared across tile re-enumeration for this sign-in screen.
+    ULONGLONG _notifyingEpoch = 0;
+    CFaceCredential* _selected = nullptr;  // Identity only; the worker owns a tile reference.
+    ULONGLONG _epoch = 0;
 };
 
 // FaceHello 的 Credential Provider:在登录/解锁场景下枚举出 1 个「刷脸」磁贴。
-class CFaceProvider : public ICredentialProvider, public ICredentialProviderWithDisplayState
+class CFaceProvider : public ICredentialProvider, public ICredentialProviderWithDisplayState,
+                      public ICredentialProviderSetUserArray
 {
 public:
     // IUnknown
@@ -58,16 +68,18 @@ public:
         BOOL* pbAutoLogonWithDefault);
     IFACEMETHODIMP GetCredentialAt(DWORD dwIndex, ICredentialProviderCredential** ppcpc);
     IFACEMETHODIMP SetDisplayState(DWORD flags);
+    IFACEMETHODIMP SetUserArray(ICredentialProviderUserArray* users);
 
     CFaceProvider();
 
 private:
     ~CFaceProvider();
-    void _CreateEnumeratedCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus);
     void _ReleaseEnumeratedCredentials();
 
     LONG _cRef;
-    CFaceCredential* _pCredential;
+    std::vector<CFaceCredential*> _credentials;
+    std::vector<std::wstring> _sids;
+    CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus = CPUS_INVALID;
     AutoLogonBridge* _autoLogon;
     bool _sawLockCover = false;
     bool _signInVisible = false;

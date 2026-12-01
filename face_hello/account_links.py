@@ -32,20 +32,27 @@ class LoginTarget:
     secret_id: str | None = None
 
 
-def account_for_sid(sid: str) -> LocalAccount | None:
+def account_for_sid(sid: str, *, independent: bool = False) -> LocalAccount | None:
     try:
         native = win32security.ConvertStringSidToSid(sid)
         name, domain, kind = win32security.LookupAccountSid(None, native)
         if kind != win32security.SidTypeUser or domain.casefold() != win32api.GetComputerName().casefold():
             return None
-        account = local_account(name)
+        # An existing standalone Microsoft-backed login uses its local SAM alias.
+        # Sharing a profile still requires two ordinary local accounts.
+        if independent:
+            sam = lookup_local_user(name)
+            account = LocalAccount(*sam) if sam else None
+        else:
+            account = local_account(name)
     except (LinkError, OSError, pywintypes.error):
         return None
-    return account if account.sid == sid else None
+    return account if account and account.sid == sid else None
 
 
 def login_target(store: FaceStore, sid: str) -> LoginTarget | None:
-    account = account_for_sid(sid)
+    bound = any(sid in (link.owner_sid, link.target_sid) for link in store.account_links)
+    account = account_for_sid(sid, independent=not bound)
     if account is None:
         return None
     for link in store.account_links:

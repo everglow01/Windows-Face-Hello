@@ -2,13 +2,14 @@
 
 #include <windows.h>
 #include <credentialprovider.h>
+#include <ctxtcall.h>
 #include <string>
 #include "common.h"
 
 class AutoLogonBridge;
 
 // 单个「刷脸」磁贴。
-class CFaceCredential : public ICredentialProviderCredential
+class CFaceCredential : public ICredentialProviderCredential2
 {
 public:
     // IUnknown
@@ -43,9 +44,13 @@ public:
         PWSTR* ppwszOptionalStatusText,
         CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon);
 
-    HRESULT Initialize(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, AutoLogonBridge* autoLogon);
+    IFACEMETHODIMP GetUserSid(PWSTR* sid);
+    HRESULT Initialize(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, AutoLogonBridge* autoLogon,
+                       const std::wstring& sid);
+    void Retire();
     void SetSignInState(bool visible, bool ended);
     bool HasReadyResult();
+    bool OfferDefault();
     CFaceCredential();
 
 private:
@@ -59,18 +64,17 @@ private:
     // 锁屏刷脸最多尝试次数;用尽退回密码。
     static const int kMaxFaceAttempts = 3;
 
-    void _StartAuthThread(bool automatic = false);
-    void _StopAuthThread();
+    void _StartAuthThread(bool automatic = false, ULONGLONG expectedEpoch = 0);
     void _StartHotkeyThread();
-    void _StopHotkeyThread();
-    bool _CanUseResultLocked() const;
-    void _ClearAutomaticResult();
-    void _AuthLoop();
-    void _HotkeyLoop();
-    static DWORD WINAPI _AuthThreadProc(LPVOID param);
-    static DWORD WINAPI _HotkeyThreadProc(LPVOID param);
-    void _SetStatus(PCWSTR text);  // 线程安全地更新状态字段并通知 LogonUI
-    void _OnScanFailed(const std::wstring& reason);  // 一次扫描失败:计数 + 刷新状态(含剩余次数)
+    bool _CanUseResultLocked();
+    bool _CurrentLocked(ULONGLONG epoch);
+    bool _Running(ULONGLONG epoch);
+    void _ClearResultLocked();
+    void _LaunchThread(bool hotkey, ULONGLONG epoch);
+    void _AuthLoop(ULONGLONG epoch);
+    void _HotkeyLoop(ULONGLONG epoch);
+    void _SetStatus(PCWSTR text, ULONGLONG epoch, bool notify = false);
+    void _OnScanFailed(const std::wstring& reason, ULONGLONG epoch);
     PCWSTR _L(PCWSTR zh, PCWSTR en) const { return _en ? en : zh; }  // 按 lang.txt 选中/英文
 
     LONG _cRef;
@@ -78,22 +82,23 @@ private:
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
     AutoLogonBridge* _autoLogon;
     ICredentialProviderCredentialEvents* _pCredProvCredentialEvents;
+    IContextCallback* _uiContext = nullptr;
     PWSTR _rgFieldStrings[FFI_NUM_FIELDS]; // 各文本字段当前内容(CoTaskMem)
 
     CRITICAL_SECTION _cs;          // 保护 _authState/_authUser/状态字段/events 调用
-    HANDLE _hAuthThread;
-    HANDLE _hHotkeyThread;
-    volatile LONG _stopFlag;       // 1 = 请求停止扫描线程
-    volatile LONG _hotkeyStopFlag;
+    std::wstring _sid;
+    ULONGLONG _epoch = 0;
+    ULONGLONG _hotkeyEpoch = 0;
+    bool _retired = false;
     AuthState _authState;
     std::wstring _authUser;        // 认证通过的账户名(供 GetSerialization)
+    std::wstring _secretId;
     int _failCount;               // 已失败的刷脸次数(达 kMaxFaceAttempts 后停止重试,退回密码)
     int _hotkeyVk;
     StartMode _startMode = StartMode::Manual;
     bool _selected = false;
     bool _signInVisible = false;
-    bool _autoStarted = false;       // 本磁贴最多自动发起一轮
+    bool _defaultOffered = false;    // Windows was offered this exact tile for submission.
     bool _automaticRun = false;
-    bool _automaticCancelled = false;
     ULONGLONG _automaticResultUntil = 0;
 };

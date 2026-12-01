@@ -11,20 +11,13 @@ namespace PipeClient
     // 失败(服务未启动/忙/无响应)返回 false,outResponse 为原因文案。
     bool Call(const std::wstring& jsonRequest, std::wstring& outResponse);
 
-    // ping 成功/失败都通过 outSummary 返回服务原文。
-    bool Ping(std::wstring& outSummary);
-
-    // 便捷封装:authenticate。返回 false 表示传输失败(服务没起等),outReason 给原因;
-    // 返回 true 表示拿到了服务响应,识别结果在 outOk:成功时 outUser 为用户名,
-    // 失败时 outReason 为拒绝原因。
-    bool Authenticate(bool& outOk, std::wstring& outUser, std::wstring& outReason);
-
-    // 启动一次后台认证(立即返回)。传输失败返回 false。
-    bool AuthStart(std::wstring& outReason);
-
-    // 轮询认证进度。传输失败返回 false。否则:outDone=是否结束;
-    // 未结束时 outInstruction 为当前活体提示;结束时 outSuccess 表示成功与否,
-    // 成功 outUser 为用户名,失败 outReason 为原因。
-    bool AuthPoll(bool& outDone, bool& outSuccess, std::wstring& outInstruction,
-                  std::wstring& outUser, std::wstring& outReason);
+    struct ScanResult
+    {
+        bool done = false;
+        bool success = false;
+        std::wstring instruction, user, secretId, reason;
+    };
+    bool AuthStart(const std::wstring& sid, std::wstring& scanId, std::wstring& reason);
+    bool AuthPoll(const std::wstring& sid, const std::wstring& scanId, ScanResult& result);
+    void AuthCancel(const std::wstring& sid, const std::wstring& scanId);
 }

@@ -1,4 +1,8 @@
 #include <new>
+#include <thread>
+#include <mutex>
+#include <roapi.h>
+#include "LocalAccount.h"
 #include <string>
 #include <string_view>
 #include <shlwapi.h>
@@ -16,8 +20,10 @@
 // Windows 可能在自动提交后要求确认。短时保留已验证的结果，等待同一磁贴提交。
 constexpr ULONGLONG kAutomaticResultMs = 10000;
 
-// 生成一张纯色磁贴位图,供自定义头像不可用时回退。
-static HBITMAP _CreateSolidBitmap(int w, int h, COLORREF color)
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
+// Reuse the console icon for the sign-in option when no custom image is set.
+static HBITMAP _DefaultTileBitmap(int w, int h)
 {
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -31,11 +37,20 @@ static HBITMAP _CreateSolidBitmap(int w, int h, COLORREF color)
     HBITMAP hbmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
     if (hbmp && pBits)
     {
-        const DWORD bgr = (GetRValue(color) << 16) | (GetGValue(color) << 8) | GetBValue(color);
         DWORD* px = static_cast<DWORD*>(pBits);
         for (int i = 0; i < w * h; ++i)
         {
-            px[i] = 0xFF000000 | bgr; // 不透明
+            px[i] = 0xFF253245;
+        }
+        HICON icon = static_cast<HICON>(LoadImageW(reinterpret_cast<HINSTANCE>(&__ImageBase),
+            MAKEINTRESOURCEW(101), IMAGE_ICON, w, h, LR_SHARED));
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (dc)
+        {
+            HGDIOBJ old = SelectObject(dc, hbmp);
+            if (icon) DrawIconEx(dc, 0, 0, icon, w, h, 0, nullptr, DI_NORMAL);
+            SelectObject(dc, old);
+            DeleteDC(dc);
         }
     }
     return hbmp;
@@ -225,9 +240,8 @@ CFaceCredential::StartMode CFaceCredential::_ReadStartMode()
 }
 
 CFaceCredential::CFaceCredential()
-    : _cRef(1), _cpus(CPUS_INVALID), _autoLogon(nullptr),
-      _pCredProvCredentialEvents(nullptr), _hAuthThread(nullptr), _hHotkeyThread(nullptr),
-      _stopFlag(0), _hotkeyStopFlag(0), _authState(AuthState::Idle), _en(false),
+    : _cRef(1), _en(false), _cpus(CPUS_INVALID), _autoLogon(nullptr),
+      _pCredProvCredentialEvents(nullptr), _authState(AuthState::Idle),
       _failCount(0), _hotkeyVk(0)
 {
     ZeroMemory(_rgFieldStrings, sizeof(_rgFieldStrings));
@@ -237,8 +251,7 @@ CFaceCredential::CFaceCredential()
 
 CFaceCredential::~CFaceCredential()
 {
-    _StopHotkeyThread();
-    _StopAuthThread();
+    if (_uiContext) _uiContext->Release();
     DeleteCriticalSection(&_cs);
     for (PWSTR& s : _rgFieldStrings)
     {
@@ -258,8 +271,12 @@ CFaceCredential::~CFaceCredential()
     DllRelease();
 }
 
-HRESULT CFaceCredential::Initialize(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, AutoLogonBridge* autoLogon)
+HRESULT CFaceCredential::Initialize(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, AutoLogonBridge* autoLogon,
+                                    const std::wstring& sid)
 {
+    _sid = sid;
+    HRESULT contextHr = CoGetObjectContext(IID_PPV_ARGS(&_uiContext));
+    if (FAILED(contextHr)) return contextHr;
     _cpus = cpus;
     _autoLogon = autoLogon;
     if (_autoLogon)
@@ -298,9 +315,16 @@ IFACEMETHODIMP CFaceCredential::QueryInterface(REFIID riid, void** ppv)
     static const QITAB qit[] =
     {
         QITABENT(CFaceCredential, ICredentialProviderCredential),
+        QITABENT(CFaceCredential, ICredentialProviderCredential2),
         { nullptr },
     };
     return QISearch(this, qit, riid, ppv);
+}
+
+IFACEMETHODIMP CFaceCredential::GetUserSid(PWSTR* sid)
+{
+    if (!sid) return E_POINTER;
+    return SHStrDupW(_sid.c_str(), sid);
 }
 
 IFACEMETHODIMP CFaceCredential::Advise(ICredentialProviderCredentialEvents* pcpce)
@@ -323,6 +347,7 @@ IFACEMETHODIMP CFaceCredential::Advise(ICredentialProviderCredentialEvents* pcpc
 IFACEMETHODIMP CFaceCredential::UnAdvise()
 {
     EnterCriticalSection(&_cs);
+    // The event sink belongs to the view. Selection belongs to Set(De)Selected.
     ICredentialProviderCredentialEvents* old = _pCredProvCredentialEvents;
     _pCredProvCredentialEvents = nullptr;
     LeaveCriticalSection(&_cs);
@@ -335,65 +360,91 @@ IFACEMETHODIMP CFaceCredential::UnAdvise()
 
 IFACEMETHODIMP CFaceCredential::SetSelected(BOOL* pbAutoLogon)
 {
-    bool firstReady;
+    if (!pbAutoLogon) return E_POINTER;
+    *pbAutoLogon = FALSE;
     EnterCriticalSection(&_cs);
+    if (_retired) { LeaveCriticalSection(&_cs); return S_FALSE; }
+    if (!_selected && _authState == AuthState::Success && !_autoLogon->IsNotifying(this, _epoch))
+        _autoLogon->Deselect(this);
+    const auto epoch = _autoLogon->Select(this);
+    if (_epoch != epoch)
+        _ClearResultLocked();
+    _epoch = epoch;
     _selected = true;
-    firstReady = (_authState == AuthState::Idle && _failCount == 0);
-    *pbAutoLogon = _automaticRun && _CanUseResultLocked()
-        && _autoLogon && _autoLogon->IsRequested() ? TRUE : FALSE;
+    const bool firstReady = _authState == AuthState::Idle && _failCount == 0;
+    *pbAutoLogon = _CanUseResultLocked() && _autoLogon->IsRequested();
     LeaveCriticalSection(&_cs);
-    if (firstReady)
-    {
-        _SetStatus(_L(L"按 → 开始刷脸", L"Press → to start face unlock"));
-    }
+    if (firstReady) _SetStatus(_L(L"按 → 开始刷脸", L"Press → to start face unlock"), epoch);
     _StartHotkeyThread();
-    if (_startMode == StartMode::SignIn)
-        _StartAuthThread(true);
+    if (_startMode == StartMode::SignIn) _StartAuthThread(true);
     return S_OK;
+}
+
+void CFaceCredential::_ClearResultLocked()
+{
+    _authState = AuthState::Idle;
+    _authUser.clear();
+    _secretId.clear();
+    _automaticResultUntil = 0;
+    _defaultOffered = false;
 }
 
 IFACEMETHODIMP CFaceCredential::SetDeselected()
 {
     EnterCriticalSection(&_cs);
+    // An already enumerated default can be serialized after this view detaches.
+    // A new selection, lock cover or account-list change invalidates its epoch.
+    const bool refresh = _CanUseResultLocked() && (_autoLogon->IsNotifying(this, _epoch)
+        || (_defaultOffered && _autoLogon->IsRequested()));
     _selected = false;
-    // 自己请求 LogonUI 刷新时，Windows 可能在枚举过程中暂时取消选中同一磁贴。
-    const bool refreshing = _authState == AuthState::Success && _autoLogon && _autoLogon->IsNotifying();
-    if (_automaticRun && !refreshing)
-        _automaticCancelled = true;
+    if (!refresh)
+    {
+        if (_autoLogon) _autoLogon->Deselect(this);
+        _ClearResultLocked();
+    }
     LeaveCriticalSection(&_cs);
-    _StopHotkeyThread();
-    _StopAuthThread();
     return S_OK;
+}
+
+void CFaceCredential::Retire()
+{
+    EnterCriticalSection(&_cs);
+    _retired = true;
+    _selected = false;
+    if (_autoLogon) _autoLogon->Deselect(this);
+    _ClearResultLocked();
+    LeaveCriticalSection(&_cs);
+    UnAdvise();
 }
 
 void CFaceCredential::SetSignInState(bool visible, bool ended)
 {
     EnterCriticalSection(&_cs);
     _signInVisible = visible;
-    // 普通刷新可能暂时隐藏 Provider。只有封面重新出现或关机才作废自动结果。
-    if (ended && _automaticRun)
-        _automaticCancelled = true;
-    LeaveCriticalSection(&_cs);
-    if (visible && _startMode == StartMode::SignIn)
-        _StartAuthThread(true);
-}
-
-bool CFaceCredential::_CanUseResultLocked() const
-{
-    return _authState == AuthState::Success && !_automaticCancelled
-        && (!_automaticRun || (GetTickCount64() < _automaticResultUntil
-            && (_selected || (_autoLogon && _autoLogon->IsNotifying()))));
-}
-
-void CFaceCredential::_ClearAutomaticResult()
-{
-    EnterCriticalSection(&_cs);
-    if (_automaticRun && _authState == AuthState::Success)
+    if (ended)
     {
-        _authState = AuthState::Idle;
-        _authUser.clear();
+        if (_selected) _epoch = _autoLogon->Select(this, true);
+        else _autoLogon->Deselect(this);
+        _ClearResultLocked();
     }
     LeaveCriticalSection(&_cs);
+    if (visible)
+    {
+        _StartHotkeyThread();
+        if (_startMode == StartMode::SignIn) _StartAuthThread(true);
+    }
+}
+
+bool CFaceCredential::_CurrentLocked(ULONGLONG epoch)
+{
+    return !_retired && epoch && epoch == _epoch && _autoLogon->IsCurrent(this, epoch);
+}
+
+bool CFaceCredential::_CanUseResultLocked()
+{
+    return _authState == AuthState::Success && _CurrentLocked(_epoch)
+        && GetTickCount64() < _automaticResultUntil && (_selected || _autoLogon->IsNotifying(this, _epoch)
+            || (_defaultOffered && _autoLogon->IsRequested()));
 }
 
 bool CFaceCredential::HasReadyResult()
@@ -404,277 +455,203 @@ bool CFaceCredential::HasReadyResult()
     return ready;
 }
 
-// 仅在空闲/失败态允许开始扫描。自动模式需通过额外的界面状态检查。
-void CFaceCredential::_StartAuthThread(bool automatic)
+bool CFaceCredential::OfferDefault()
+{
+    EnterCriticalSection(&_cs);
+    // A detached tile may finish a submission already offered to Windows, but
+    // cannot become the default of a later enumeration on another sign-in option.
+    const bool ready = (_selected || _autoLogon->IsNotifying(this, _epoch))
+        && _CanUseResultLocked() && _autoLogon->IsRequested();
+    _defaultOffered = ready;
+    LeaveCriticalSection(&_cs);
+    return ready;
+}
+
+bool CFaceCredential::_Running(ULONGLONG epoch)
+{
+    EnterCriticalSection(&_cs);
+    const bool running = _selected && _CurrentLocked(epoch) && _authState == AuthState::Running;
+    LeaveCriticalSection(&_cs);
+    return running;
+}
+
+void CFaceCredential::_StartAuthThread(bool automatic, ULONGLONG expectedEpoch)
 {
     if (automatic)
     {
         DWORD session = 0;
         const DWORD console = WTSGetActiveConsoleSessionId();
         if (console == 0xFFFFFFFF || !ProcessIdToSessionId(GetCurrentProcessId(), &session)
-            || session != console || GetSystemMetrics(SM_REMOTESESSION))
-        {
-            return;
-        }
+            || session != console || GetSystemMetrics(SM_REMOTESESSION)) return;
     }
-    // 回收上一轮已自然结束的线程句柄,否则失败/成功后再选中磁贴无法重新扫描。
-    if (_hAuthThread != nullptr && WaitForSingleObject(_hAuthThread, 0) == WAIT_OBJECT_0)
-    {
-        CloseHandle(_hAuthThread);
-        _hAuthThread = nullptr;
-    }
-
-    bool canStart = false;
     EnterCriticalSection(&_cs);
-    const bool allowTrigger = !automatic ||
-        (_startMode == StartMode::SignIn && _selected && _signInVisible &&
-         !_autoStarted && _authState == AuthState::Idle && _failCount == 0);
-    if (allowTrigger && _hAuthThread == nullptr &&
-        (_authState == AuthState::Idle || _authState == AuthState::Failed) &&
-        _failCount < kMaxFaceAttempts)  // 用尽 3 次后:自动起与手动重试都不再刷脸
+    const auto epoch = _epoch;
+    const bool canStart = _selected && _CurrentLocked(epoch) && (!expectedEpoch || epoch == expectedEpoch)
+        && (_authState == AuthState::Idle || _authState == AuthState::Failed)
+        && _failCount < kMaxFaceAttempts && (!automatic || (_startMode == StartMode::SignIn
+            && _signInVisible && !_failCount)) && _autoLogon->ClaimScanStart(automatic);
+    if (canStart)
     {
         _authState = AuthState::Running;
-        _stopFlag = 0;
-        _autoStarted = _autoStarted || automatic;
         _automaticRun = automatic;
-        _automaticCancelled = false;
-        _automaticResultUntil = 0;
-        canStart = true;
     }
     LeaveCriticalSection(&_cs);
-    if (!canStart)
-    {
-        return;
-    }
-    AddRef();  // 线程持有一个引用,线程退出时释放
-    _hAuthThread = CreateThread(nullptr, 0, _AuthThreadProc, this, 0, nullptr);
-    if (_hAuthThread == nullptr)
-    {
-        Release();
-        EnterCriticalSection(&_cs);
-        _authState = AuthState::Idle;
-        LeaveCriticalSection(&_cs);
-    }
-}
-
-// 取消选中/销毁时停掉扫描线程(等它退出,确保不再回调已失效的 events)。
-void CFaceCredential::_StopAuthThread()
-{
-    InterlockedExchange(&_stopFlag, 1);
-    HANDLE h = _hAuthThread;
-    _hAuthThread = nullptr;
-    if (h != nullptr)
-    {
-        if (GetThreadId(h) != GetCurrentThreadId())
-        {
-            WaitForSingleObject(h, 5000);  // poll 很快返回,通常 <1s
-        }
-        CloseHandle(h);
-    }
-    EnterCriticalSection(&_cs);
-    if (_authState == AuthState::Running)
-    {
-        _authState = AuthState::Idle;
-    }
-    LeaveCriticalSection(&_cs);
+    if (canStart) _LaunchThread(false, epoch);
 }
 
 void CFaceCredential::_StartHotkeyThread()
 {
-    if (_hotkeyVk == 0 || _startMode != StartMode::Manual)
-        return;
-    if (_hHotkeyThread != nullptr && WaitForSingleObject(_hHotkeyThread, 0) == WAIT_OBJECT_0)
-    {
-        CloseHandle(_hHotkeyThread);
-        _hHotkeyThread = nullptr;
-    }
-
-    bool canStart = false;
+    if (_hotkeyVk == 0 || _startMode != StartMode::Manual) return;
     EnterCriticalSection(&_cs);
-    if (_hHotkeyThread == nullptr && _authState != AuthState::Running &&
-        _authState != AuthState::Success && _failCount < kMaxFaceAttempts)
-    {
-        _hotkeyStopFlag = 0;
-        canStart = true;
-    }
+    const auto epoch = _epoch;
+    const bool start = _selected && _CurrentLocked(epoch) && _hotkeyEpoch != epoch;
+    if (start) _hotkeyEpoch = epoch;
     LeaveCriticalSection(&_cs);
-    if (!canStart)
-        return;
+    if (start) _LaunchThread(true, epoch);
+}
+
+void CFaceCredential::_LaunchThread(bool hotkey, ULONGLONG epoch)
+{
     AddRef();
-    _hHotkeyThread = CreateThread(nullptr, 0, _HotkeyThreadProc, this, 0, nullptr);
-    if (_hHotkeyThread == nullptr)
+    try
     {
+        std::thread([this, hotkey, epoch] {
+            HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+            if (SUCCEEDED(hr))
+            {
+                if (hotkey) _HotkeyLoop(epoch);
+                else _AuthLoop(epoch);
+                RoUninitialize();
+            }
+            else if (!hotkey) _OnScanFailed(L"Could not initialize the scan worker", epoch);
+            Release();
+        }).detach();
+    }
+    catch (const std::exception&)
+    {
+        if (!hotkey) _OnScanFailed(L"Could not start the scan worker", epoch);
         Release();
     }
 }
 
-void CFaceCredential::_StopHotkeyThread()
+void CFaceCredential::_HotkeyLoop(ULONGLONG epoch)
 {
-    InterlockedExchange(&_hotkeyStopFlag, 1);
-    HANDLE h = _hHotkeyThread;
-    _hHotkeyThread = nullptr;
-    if (h != nullptr)
-    {
-        if (GetThreadId(h) != GetCurrentThreadId())
-        {
-            WaitForSingleObject(h, 1000);
-        }
-        CloseHandle(h);
-    }
-}
-
-DWORD WINAPI CFaceCredential::_AuthThreadProc(LPVOID param)
-{
-    CFaceCredential* self = static_cast<CFaceCredential*>(param);
-    self->_AuthLoop();
-    self->Release();  // 对应 _StartAuthThread 的 AddRef
-    return 0;
-}
-
-DWORD WINAPI CFaceCredential::_HotkeyThreadProc(LPVOID param)
-{
-    CFaceCredential* self = static_cast<CFaceCredential*>(param);
-    self->_HotkeyLoop();
-    self->Release();
-    return 0;
-}
-
-void CFaceCredential::_HotkeyLoop()
-{
-    GetAsyncKeyState(_hotkeyVk);
     bool wasDown = (GetAsyncKeyState(_hotkeyVk) & 0x8000) != 0;
     for (;;)
     {
-        if (InterlockedCompareExchange(&_hotkeyStopFlag, 0, 0) == 1)
-            return;
-        SHORT st = GetAsyncKeyState(_hotkeyVk);
-        bool down = (st & 0x8000) != 0;
-        if ((st & 0x0001) != 0 || (down && !wasDown))
-        {
-            _StartAuthThread();
-            return;
-        }
+        EnterCriticalSection(&_cs);
+        const bool current = _CurrentLocked(epoch);
+        LeaveCriticalSection(&_cs);
+        if (!current) return;
+        SHORT state = GetAsyncKeyState(_hotkeyVk);
+        bool down = (state & 0x8000) != 0;
+        if ((state & 1) || (down && !wasDown)) _StartAuthThread(false, epoch);
         wasDown = down;
         Sleep(30);
     }
 }
 
-void CFaceCredential::_AuthLoop()
+void CFaceCredential::_AuthLoop(ULONGLONG epoch)
 {
-    std::wstring reason;
-    if (!PipeClient::AuthStart(reason))
+    // A delayed start from a deselected tile must not replace the newer scan.
+    static std::mutex starts;
+    std::wstring id, reason;
     {
-        _OnScanFailed(std::wstring(_L(L"认证服务不可用: ", L"Auth service unavailable: ")) + reason);
-        return;
+        std::lock_guard<std::mutex> guard(starts);
+        if (!_Running(epoch)) return;
+        PipeClient::AuthStart(_sid, id, reason);
     }
-
-    for (;;)
+    if (id.empty()) { _OnScanFailed(reason, epoch); return; }
+    while (_Running(epoch))
     {
-        if (InterlockedCompareExchange(&_stopFlag, 0, 0) == 1)
+        PipeClient::ScanResult result;
+        if (!PipeClient::AuthPoll(_sid, id, result))
         {
-            return;  // 被取消;状态已在 _StopAuthThread 里复位
-        }
-        bool done = false, success = false;
-        std::wstring instr, user, rsn;
-        if (!PipeClient::AuthPoll(done, success, instr, user, rsn))
-        {
-            _OnScanFailed(_L(L"与认证服务通信中断", L"Lost connection to auth service"));
+            PipeClient::AuthCancel(_sid, id);
+            _OnScanFailed(_L(L"认证服务未确认本次扫描", L"Service did not confirm this scan"), epoch);
             return;
         }
-        if (!done)
+        if (!result.done)
         {
-            if (!instr.empty())
-            {
-                _SetStatus(instr.c_str());  // 把"请眨眼/转头"刷到锁屏
-            }
+            if (!result.instruction.empty()) _SetStatus(result.instruction.c_str(), epoch);
             Sleep(400);
             continue;
         }
-        EnterCriticalSection(&_cs);
-        if (_automaticCancelled || InterlockedCompareExchange(&_stopFlag, 0, 0) != 0)
+        if (!result.success) { _OnScanFailed(result.reason, epoch); return; }
+        std::wstring account, domain;
+        if (!LocalAccountForSid(_sid, account, domain)
+            || CompareStringOrdinal(result.user.c_str(), -1, account.c_str(), -1, TRUE) != CSTR_EQUAL)
         {
-            _authState = AuthState::Idle;
-            LeaveCriticalSection(&_cs);
+            _OnScanFailed(_L(L"账户不匹配，请重新选择账户", L"Account mismatch. Select the account again."), epoch);
             return;
         }
-        if (success)
+        EnterCriticalSection(&_cs);
+        const bool current = _selected && _CurrentLocked(epoch) && _authState == AuthState::Running;
+        if (current)
         {
-            _authUser = user;
+            _authUser = std::move(result.user);
+            _secretId = std::move(result.secretId);
             _authState = AuthState::Success;
-            if (_automaticRun)
-                _automaticResultUntil = GetTickCount64() + kAutomaticResultMs;
+            _automaticResultUntil = GetTickCount64() + kAutomaticResultMs;
         }
         LeaveCriticalSection(&_cs);
-        if (success)
-        {
-            _SetStatus(_L(L"识别通过,正在登录…", L"Recognized, signing in…"));
-            if (_autoLogon != nullptr)
-            {
-                _autoLogon->Signal();  // 触发 LogonUI 调 GetSerialization
-            }
-        }
-        else
-        {
-            _OnScanFailed(std::wstring(_L(L"刷脸未通过: ", L"Face check failed: ")) + rsn);
-        }
+        if (current) _SetStatus(_L(L"识别通过，正在登录…", L"Recognized, signing in…"), epoch, true);
         return;
     }
+    PipeClient::AuthCancel(_sid, id);
 }
 
-void CFaceCredential::_SetStatus(PCWSTR text)
+void CFaceCredential::_SetStatus(PCWSTR text, ULONGLONG epoch, bool notify)
 {
-    ICredentialProviderCredentialEvents* events = nullptr;
-    std::wstring status(text ? text : L"");
-    EnterCriticalSection(&_cs);
-    CoTaskMemFree(_rgFieldStrings[FFI_STATUS]);
-    _rgFieldStrings[FFI_STATUS] = nullptr;
-    SHStrDupW(text, &_rgFieldStrings[FFI_STATUS]);
-    if (_pCredProvCredentialEvents != nullptr && _rgFieldStrings[FFI_STATUS] != nullptr &&
-        InterlockedCompareExchange(&_stopFlag, 0, 0) == 0)
-    {
-        events = _pCredProvCredentialEvents;
-        events->AddRef();
-    }
-    LeaveCriticalSection(&_cs);
-    if (events)
-    {
-        events->SetFieldString(this, FFI_STATUS, status.c_str());
-        events->Release();
-    }
+    // LogonUI owns these COM interfaces in its apartment. Do not call them
+    // from the camera polling thread or wait for that thread on deselection.
+    struct Update { CFaceCredential* tile; PCWSTR text; ULONGLONG epoch; bool notify; };
+    Update update{this, text, epoch, notify};
+    ComCallData call{};
+    call.pUserDefined = &update;
+    _uiContext->ContextCallback([](ComCallData* data) -> HRESULT {
+        auto& u = *static_cast<Update*>(data->pUserDefined);
+        auto* self = u.tile;
+        EnterCriticalSection(&self->_cs);
+        if (!self->_CurrentLocked(u.epoch) || !self->_selected)
+        {
+            LeaveCriticalSection(&self->_cs);
+            return S_FALSE;
+        }
+        PWSTR& status = self->_rgFieldStrings[FFI_STATUS];
+        CoTaskMemFree(status);
+        status = nullptr;
+        SHStrDupW(u.text, &status);
+        auto* events = self->_pCredProvCredentialEvents;
+        if (events) events->AddRef();
+        LeaveCriticalSection(&self->_cs);
+        if (events)
+        {
+            events->SetFieldString(self, FFI_STATUS, u.text);
+            events->Release();
+        }
+        if (u.notify && self->HasReadyResult()) self->_autoLogon->Signal(self, u.epoch);
+        return S_OK;
+    }, &call, IID_ICallbackWithNoReentrancyToApplicationSTA, 5, nullptr);
 }
 
-// 一次刷脸扫描失败:计数 +1、置 Failed,据剩余次数刷新状态文字。
-// 任何失败都算(置信度低/反欺骗/活体/不匹配,或服务不可用/通信中断)。
-// 文案里的「→」是 LogonUI 渲染的提交按钮箭头;工程用 /utf-8 编译,直接写中文与 → 均可。
-void CFaceCredential::_OnScanFailed(const std::wstring& reason)
+void CFaceCredential::_OnScanFailed(const std::wstring& reason, ULONGLONG epoch)
 {
-    int remaining;
     EnterCriticalSection(&_cs);
+    if (!_selected || !_CurrentLocked(epoch) || _authState != AuthState::Running)
+    {
+        LeaveCriticalSection(&_cs);
+        return;
+    }
     ++_failCount;
     _authState = AuthState::Failed;
-    remaining = kMaxFaceAttempts - _failCount;
+    const int remaining = kMaxFaceAttempts - _failCount;
     LeaveCriticalSection(&_cs);
-
-    std::wstring msg;
+    std::wstring msg = reason;
     if (remaining > 0)
-    {
-        // 例:"刷脸未通过: 相似度低(按 → 重试,剩 2 次)"
-        msg = reason;
-        msg += _L(L"(按 → 重试,剩 ", L" (press → to retry, ");
-        msg += std::to_wstring(remaining);
-        msg += _L(L" 次)", L" left)");
-    }
-    else
-    {
-        msg = _L(L"刷脸已失败 ", L"Face unlock failed ");
-        msg += std::to_wstring(kMaxFaceAttempts);
-        msg += _L(L" 次,请改用密码登录", L" times — use your password");
-    }
-    _SetStatus(msg.c_str());
-    if (remaining > 0)
-    {
-        _StartHotkeyThread();
-    }
+        msg += _L(L"（按 → 重试，剩 ", L" (press → to retry, ") + std::to_wstring(remaining) + _L(L" 次）", L" left)");
+    else msg += _L(L"（请使用密码或 PIN）", L" (use your password or PIN)");
+    _SetStatus(msg.c_str(), epoch);
 }
 
 IFACEMETHODIMP CFaceCredential::GetFieldState(
@@ -695,6 +672,8 @@ IFACEMETHODIMP CFaceCredential::GetStringValue(DWORD dwFieldID, PWSTR* ppwsz)
 {
     if (dwFieldID < FFI_NUM_FIELDS && ppwsz)
     {
+        if (dwFieldID == FFI_PROVIDER_LABEL)
+            return SHStrDupW(L"FaceHello", ppwsz);
         PCWSTR src = _rgFieldStrings[dwFieldID] ? _rgFieldStrings[dwFieldID] : L"";
         return SHStrDupW(src, ppwsz);
     }
@@ -711,7 +690,7 @@ IFACEMETHODIMP CFaceCredential::GetBitmapValue(DWORD dwFieldID, HBITMAP* phbmp)
         if (_FindFirstImageInFolder(L"C:\\ProgramData\\FaceHello\\", imgPath, ARRAYSIZE(imgPath)))
             hbmp = _LoadBitmapFromFileWIC(imgPath, 128, 128);
         if (!hbmp)
-            hbmp = _CreateSolidBitmap(128, 128, RGB(0, 120, 215)); // Windows 蓝
+            hbmp = _DefaultTileBitmap(128, 128);
         if (hbmp)
         {
             *phbmp = hbmp;
@@ -749,70 +728,43 @@ IFACEMETHODIMP CFaceCredential::GetSerialization(
     *ppwszOptionalStatusText = nullptr;
     *pcpsiOptionalStatusIcon = CPSI_NONE;
 
-    // 识别由后台扫描线程完成,这里只看缓存结果。
-    //    未识别成功就返回 NOT_FINISHED(LogonUI 仅在自动提交时调到这里)。
-    std::wstring user;
+    std::wstring user, secretId;
     EnterCriticalSection(&_cs);
-    const bool hadResult = (_authState == AuthState::Success);
-    const bool ready = _CanUseResultLocked();
-    const bool automatic = _automaticRun;
+    const auto epoch = _epoch;
+    const bool hadResult = _authState == AuthState::Success;
+    const bool ready = (_selected || _defaultOffered) && _CanUseResultLocked();
     if (ready)
-        user = _authUser;
-    if (hadResult && (!ready || !automatic))
     {
-        _authUser.clear();
-        _authState = AuthState::Idle;
+        user = _authUser;
+        secretId = _secretId;
     }
+    else if (hadResult) _ClearResultLocked();
     LeaveCriticalSection(&_cs);
-    if (hadResult && _autoLogon)
-        _autoLogon->Clear();  // 自动提交信号只发一次，确认按钮可复用尚有效的结果。
     if (!ready)
     {
         if (hadResult)
         {
-            _SetStatus(_L(L"刷脸结果已失效，按 → 重试", L"Face result expired. Press → to retry"));
-            return S_OK;
+            _autoLogon->Clear(this, epoch);
+            _SetStatus(_L(L"刷脸结果已失效，按 → 重试", L"Scan expired. Press → to retry"), epoch);
         }
-        // 用户按了「→」提交按钮但还没识别成功:开始或重试刷脸。
-        // 还有机会且当前没有扫描在跑 → 重启刷脸;否则什么都不做——
-        // 状态文字已由 _OnScanFailed 设成「(按 → 重试,剩 N 次)」或用尽时的「请改用密码登录」,
-        // 扫描进行中(Running)则正由 _AuthLoop 刷活体提示,都不该被覆盖。
-        bool canRetry;
-        EnterCriticalSection(&_cs);
-        canRetry = (_failCount < kMaxFaceAttempts && _authState != AuthState::Running);
-        LeaveCriticalSection(&_cs);
-        if (canRetry)
-        {
-            _StartAuthThread();  // 发起下一次刷脸
-        }
-        return S_OK;  // 仍 NOT_FINISHED,不提交凭据
-    }
-    // 从 LSA Secret 取该用户登录密码(CP 在锁屏是 SYSTEM,可读)。
-    std::wstring password;
-    if (!CredVault::RetrievePassword(user, password))
-    {
-        _ClearAutomaticResult();
-        _ReportFail(_L(L"已识别,但未找到登录密码(请先写入 LSA Secret)",
-                       L"Recognized, but no sign-in password found (set it in the console first)"),
-                    ppwszOptionalStatusText, pcpsiOptionalStatusIcon);
+        else _StartAuthThread(false, epoch);
         return S_OK;
     }
 
-    // 拆 domain\user;本地账户用计算机名作域。
-    std::wstring domain, account;
-    const size_t bs = user.find(L'\\');
-    if (bs != std::wstring::npos)
+    // The Windows tile determines the KERB identity. The service must confirm it.
+    std::wstring domain, account, password;
+    if (!LocalAccountForSid(_sid, account, domain)
+        || CompareStringOrdinal(user.c_str(), -1, account.c_str(), -1, TRUE) != CSTR_EQUAL
+        || !CredVault::RetrievePassword(account, secretId, password))
     {
-        domain = user.substr(0, bs);
-        account = user.substr(bs + 1);
-    }
-    else
-    {
-        wchar_t comp[MAX_COMPUTERNAME_LENGTH + 1] = {};
-        DWORD cch = ARRAYSIZE(comp);
-        GetComputerNameW(comp, &cch);
-        domain = comp;
-        account = user;
+        EnterCriticalSection(&_cs);
+        if (_epoch == epoch) _ClearResultLocked();
+        LeaveCriticalSection(&_cs);
+        _autoLogon->Clear(this, epoch);
+        _ReportFail(_L(L"无法确认此账户的登录凭据，请使用密码或 PIN",
+                       L"Could not verify this account's credential. Use your password or PIN."),
+                    ppwszOptionalStatusText, pcpsiOptionalStatusIcon);
+        return S_OK;
     }
 
     // 打包 KERB_INTERACTIVE_UNLOCK_LOGON 交给 LSA 完成解锁。
@@ -828,18 +780,22 @@ IFACEMETHODIMP CFaceCredential::GetSerialization(
         {
             ULONG ulAuthPackage = 0;
             hr = RetrieveNegotiateAuthPackage(&ulAuthPackage);
-            if (SUCCEEDED(hr) && (!automatic || HasReadyResult()))
+            EnterCriticalSection(&_cs);
+            if (SUCCEEDED(hr) && _epoch == epoch && (_selected || _defaultOffered) && _CanUseResultLocked())
             {
                 pcpcs->ulAuthenticationPackage = ulAuthPackage;
                 pcpcs->clsidCredentialProvider = CLSID_FaceHelloProvider;
                 pcpcs->rgbSerialization = rgb;
                 pcpcs->cbSerialization = cb;
                 *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED; // 交给 LogonUI 提交
+                if (!_automaticRun || !_selected) _ClearResultLocked();
             }
             else
             {
+                SecureZeroMemory(rgb, cb);
                 CoTaskMemFree(rgb);
             }
+            LeaveCriticalSection(&_cs);
         }
     }
 
@@ -847,9 +803,12 @@ IFACEMETHODIMP CFaceCredential::GetSerialization(
     {
         SecureZeroMemory(&password[0], password.size() * sizeof(wchar_t));
     }
+    _autoLogon->Clear(this, epoch);
     if (FAILED(hr))
     {
-        _ClearAutomaticResult();
+        EnterCriticalSection(&_cs);
+        if (_epoch == epoch) _ClearResultLocked();
+        LeaveCriticalSection(&_cs);
         _ReportFail(_L(L"构造登录凭据失败", L"Failed to build sign-in credential"),
                     ppwszOptionalStatusText, pcpsiOptionalStatusIcon);
     }
@@ -857,13 +816,25 @@ IFACEMETHODIMP CFaceCredential::GetSerialization(
 }
 
 IFACEMETHODIMP CFaceCredential::ReportResult(
-    NTSTATUS /*ntsStatus*/, NTSTATUS /*ntsSubstatus*/,
+    NTSTATUS ntsStatus, NTSTATUS ntsSubstatus,
     PWSTR* ppwszOptionalStatusText,
     CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon)
 {
-    _ClearAutomaticResult();
+    EnterCriticalSection(&_cs);
+    if (_autoLogon) _autoLogon->Clear(this, _epoch);
+    _ClearResultLocked();
+    LeaveCriticalSection(&_cs);
     *ppwszOptionalStatusText = nullptr;
     *pcpsiOptionalStatusIcon = CPSI_NONE;
+    if (ntsStatus < 0)
+    {
+        wchar_t message[160];
+        StringCchPrintfW(message, ARRAYSIZE(message),
+            _L(L"Windows 拒绝了此次登录 (0x%08X)。请使用密码或 PIN。",
+               L"Windows rejected this sign-in (0x%08X). Use your password or PIN."),
+            static_cast<unsigned>(ntsSubstatus < 0 ? ntsSubstatus : ntsStatus));
+        _ReportFail(message, ppwszOptionalStatusText, pcpsiOptionalStatusIcon);
+    }
     return S_OK;
 }
 

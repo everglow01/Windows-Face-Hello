@@ -67,6 +67,12 @@ jobs:
       - name: Build Credential Provider DLL
         run: msbuild cp\FaceHelloCP.sln /p:Configuration=Release /p:Platform=x64 /m
 
+      - name: Test account tiles
+        run: |
+          msbuild cp\tests\FaceTilesTests.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\cp\tests\x64\Release\FaceTilesTests.exe
+
       - name: Upload DLL artifact
         uses: actions/upload-artifact@v4
         with:

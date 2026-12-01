@@ -256,7 +256,7 @@ class _AuthRunner:
                 current = scan.store.is_current()
                 if scan.target:
                     current = (current and time.monotonic() - scan.finished_at <= _RESULT_TTL_S
-                               and account_links.account_for_sid(target_sid) == scan.target.account)
+                               and account_links.login_target(scan.store, target_sid) == scan.target)
             except OSError:
                 current = False
             if not current:

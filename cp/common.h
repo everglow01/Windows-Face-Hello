@@ -11,7 +11,8 @@ enum FACE_FIELD_ID
     FFI_LABEL      = 1,
     FFI_SUBMIT     = 2,
     FFI_STATUS     = 3,
-    FFI_NUM_FIELDS = 4,
+    FFI_PROVIDER_LABEL = 4,
+    FFI_NUM_FIELDS = 5,
 };
 
 // 字段的显示状态(在普通磁贴 / 仅选中磁贴时显示)与交互状态。

@@ -83,7 +83,7 @@ bool PipeClient::Call(const std::wstring& jsonRequest, std::wstring& outResponse
         const DWORD err = GetLastError();
         if (err == ERROR_PIPE_BUSY)
         {
-            WaitNamedPipeW(kPipeName, 2000);  // 等一个空闲实例
+            WaitNamedPipeW(kPipeName, 100);
         }
         else if (err == ERROR_FILE_NOT_FOUND)
         {
@@ -134,108 +134,4 @@ bool PipeClient::Call(const std::wstring& jsonRequest, std::wstring& outResponse
 
     CloseHandle(hPipe);
     return ok;
-}
-
-bool PipeClient::Ping(std::wstring& outSummary)
-{
-    std::wstring resp;
-    const bool ok = Call(L"{\"cmd\": \"ping\"}", resp);
-    outSummary = resp;
-    return ok;
-}
-
-namespace
-{
-// 极简 JSON 取值(响应来自我们自己的服务,格式可控)。
-// 返回 "field": 之后第一个非空格字符的位置,找不到返回 npos。
-size_t FindValue(const std::wstring& json, const std::wstring& field)
-{
-    const std::wstring key = L"\"" + field + L"\"";
-    size_t p = json.find(key);
-    if (p == std::wstring::npos) { return std::wstring::npos; }
-    p = json.find(L':', p + key.size());
-    if (p == std::wstring::npos) { return std::wstring::npos; }
-    ++p;
-    while (p < json.size() && json[p] == L' ') { ++p; }
-    return p;
-}
-
-bool ExtractBool(const std::wstring& json, const std::wstring& field, bool& val)
-{
-    const size_t p = FindValue(json, field);
-    if (p == std::wstring::npos) { return false; }
-    if (json.compare(p, 4, L"true") == 0) { val = true; return true; }
-    if (json.compare(p, 5, L"false") == 0) { val = false; return true; }
-    return false;
-}
-
-bool ExtractString(const std::wstring& json, const std::wstring& field, std::wstring& val)
-{
-    size_t p = FindValue(json, field);
-    if (p == std::wstring::npos) { return false; }
-    p = json.find(L'"', p);
-    if (p == std::wstring::npos) { return false; }
-    const size_t end = json.find(L'"', p + 1);
-    if (end == std::wstring::npos) { return false; }
-    val = json.substr(p + 1, end - p - 1);
-    return true;
-}
-} // namespace
-
-bool PipeClient::Authenticate(bool& outOk, std::wstring& outUser, std::wstring& outReason)
-{
-    std::wstring resp;
-    if (!Call(L"{\"cmd\": \"authenticate\"}", resp))
-    {
-        outOk = false;
-        outReason = resp; // 传输失败原因
-        return false;
-    }
-
-    outOk = false;
-    ExtractBool(resp, L"ok", outOk);
-    if (outOk)
-    {
-        if (!ExtractString(resp, L"user", outUser)) { outUser.clear(); }
-        outReason.clear();
-    }
-    else if (!ExtractString(resp, L"reason", outReason))
-    {
-        outReason = resp;
-    }
-    return true; // 拿到了服务响应,结果看 outOk
-}
-
-bool PipeClient::AuthStart(std::wstring& outReason)
-{
-    std::wstring resp;
-    if (!Call(L"{\"cmd\": \"auth_start\"}", resp))
-    {
-        outReason = resp;
-        return false;
-    }
-    return true;
-}
-
-bool PipeClient::AuthPoll(bool& outDone, bool& outSuccess, std::wstring& outInstruction,
-                          std::wstring& outUser, std::wstring& outReason)
-{
-    std::wstring resp;
-    if (!Call(L"{\"cmd\": \"auth_poll\"}", resp))
-    {
-        outReason = resp;
-        return false;
-    }
-    outDone = false;
-    ExtractBool(resp, L"done", outDone);
-    outInstruction.clear();
-    ExtractString(resp, L"instruction", outInstruction);
-    if (outDone)
-    {
-        outSuccess = false;
-        ExtractBool(resp, L"success", outSuccess);
-        if (outSuccess) { ExtractString(resp, L"user", outUser); }
-        else { ExtractString(resp, L"reason", outReason); }
-    }
-    return true;
 }

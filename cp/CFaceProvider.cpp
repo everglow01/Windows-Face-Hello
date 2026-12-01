@@ -1,4 +1,7 @@
 #include <new>
+#include <algorithm>
+#include "LocalAccount.h"
+#include <shlguid.h>
 #include <shlwapi.h>
 #include "CFaceProvider.h"
 #include <wtsapi32.h>
@@ -126,10 +129,11 @@ static wchar_t g_statusLabel[] = L"Status";
 
 const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR g_fieldDescriptors[FFI_NUM_FIELDS] =
 {
-    { FFI_TILEIMAGE, CPFT_TILE_IMAGE,    g_imageLabel },
+    { FFI_TILEIMAGE, CPFT_TILE_IMAGE,    g_imageLabel, CPFG_CREDENTIAL_PROVIDER_LOGO },
     { FFI_LABEL,     CPFT_LARGE_TEXT,    g_faceLabel },
     { FFI_SUBMIT,    CPFT_SUBMIT_BUTTON, g_submitLabel },
     { FFI_STATUS,    CPFT_SMALL_TEXT,    g_statusLabel },
+    { FFI_PROVIDER_LABEL, CPFT_SMALL_TEXT, g_faceLabel, CPFG_CREDENTIAL_PROVIDER_LABEL },
 };
 
 const FIELD_STATE_PAIR g_fieldStatePairs[FFI_NUM_FIELDS] =
@@ -138,6 +142,7 @@ const FIELD_STATE_PAIR g_fieldStatePairs[FFI_NUM_FIELDS] =
     { CPFS_DISPLAY_IN_BOTH,          CPFIS_NONE }, // label
     { CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_NONE }, // submit button
     { CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_NONE }, // status text
+    { CPFS_HIDDEN, CPFIS_NONE }, // sign-in option name
 };
 
 AutoLogonBridge::AutoLogonBridge()
@@ -196,12 +201,51 @@ void AutoLogonBridge::UnAdvise()
     }
 }
 
-void AutoLogonBridge::Signal()
+ULONGLONG AutoLogonBridge::Select(CFaceCredential* tile, bool renew)
+{
+    AcquireSRWLockExclusive(&_lock);
+    if (renew && _selected != tile)
+    {
+        ReleaseSRWLockExclusive(&_lock);
+        return 0;
+    }
+    if (_selected != tile || renew)
+    {
+        _selected = tile;
+        ++_epoch;
+        InterlockedExchange(&_requested, 0);
+    }
+    const auto epoch = _epoch;
+    ReleaseSRWLockExclusive(&_lock);
+    return epoch;
+}
+
+void AutoLogonBridge::Deselect(CFaceCredential* tile)
+{
+    AcquireSRWLockExclusive(&_lock);
+    if (_selected == tile)
+    {
+        _selected = nullptr;
+        ++_epoch;
+        InterlockedExchange(&_requested, 0);
+    }
+    ReleaseSRWLockExclusive(&_lock);
+}
+
+bool AutoLogonBridge::IsCurrent(CFaceCredential* tile, ULONGLONG epoch)
+{
+    AcquireSRWLockShared(&_lock);
+    const bool current = _active && _selected == tile && _epoch == epoch;
+    ReleaseSRWLockShared(&_lock);
+    return current;
+}
+
+void AutoLogonBridge::Signal(CFaceCredential* tile, ULONGLONG epoch)
 {
     ICredentialProviderEvents* events = nullptr;
     UINT_PTR context = 0;
-    AcquireSRWLockShared(&_lock);
-    if (InterlockedCompareExchange(&_active, 0, 0) != 0)
+    AcquireSRWLockExclusive(&_lock);
+    if (_active && _selected == tile && _epoch == epoch)
     {
         InterlockedExchange(&_requested, 1);
         if (_events)
@@ -209,21 +253,25 @@ void AutoLogonBridge::Signal()
             events = _events;
             events->AddRef();
             context = _context;
+            _notifyingEpoch = epoch;
         }
     }
-    ReleaseSRWLockShared(&_lock);
+    ReleaseSRWLockExclusive(&_lock);
     if (events)
     {
-        InterlockedIncrement(&_notifying);
         events->CredentialsChanged(context);
-        InterlockedDecrement(&_notifying);
+        AcquireSRWLockExclusive(&_lock);
+        if (_notifyingEpoch == epoch) _notifyingEpoch = 0;
+        ReleaseSRWLockExclusive(&_lock);
         events->Release();
     }
 }
 
-void AutoLogonBridge::Clear()
+void AutoLogonBridge::Clear(CFaceCredential* tile, ULONGLONG epoch)
 {
-    InterlockedExchange(&_requested, 0);
+    AcquireSRWLockExclusive(&_lock);
+    if (_selected == tile && _epoch == epoch) InterlockedExchange(&_requested, 0);
+    ReleaseSRWLockExclusive(&_lock);
 }
 
 bool AutoLogonBridge::IsRequested()
@@ -231,20 +279,34 @@ bool AutoLogonBridge::IsRequested()
     return InterlockedCompareExchange(&_requested, 0, 0) != 0;
 }
 
-bool AutoLogonBridge::IsNotifying()
+bool AutoLogonBridge::ClaimScanStart(bool automatic)
 {
-    return InterlockedCompareExchange(&_notifying, 0, 0) != 0;
+    const bool first = InterlockedExchange(&_scanStarted, 1) == 0;
+    return first || !automatic;
+}
+
+void AutoLogonBridge::ResetScanStart()
+{
+    InterlockedExchange(&_scanStarted, 0);
+}
+
+bool AutoLogonBridge::IsNotifying(CFaceCredential* tile, ULONGLONG epoch)
+{
+    AcquireSRWLockShared(&_lock);
+    const bool notifying = _selected == tile && _epoch == epoch && _notifyingEpoch == epoch;
+    ReleaseSRWLockShared(&_lock);
+    return notifying;
 }
 
 void AutoLogonBridge::Deactivate()
 {
     InterlockedExchange(&_active, 0);
-    Clear();
+    InterlockedExchange(&_requested, 0);
     UnAdvise();
 }
 
 CFaceProvider::CFaceProvider()
-    : _cRef(1), _pCredential(nullptr), _autoLogon(new (std::nothrow) AutoLogonBridge())
+    : _cRef(1), _autoLogon(new (std::nothrow) AutoLogonBridge())
 {
     DllAddRef();
 }
@@ -286,6 +348,7 @@ IFACEMETHODIMP CFaceProvider::QueryInterface(REFIID riid, void** ppv)
     {
         QITABENT(CFaceProvider, ICredentialProvider),
         QITABENT(CFaceProvider, ICredentialProviderWithDisplayState),
+        QITABENT(CFaceProvider, ICredentialProviderSetUserArray),
         { nullptr },
     };
     return QISearch(this, qit, riid, ppv);
@@ -295,23 +358,16 @@ IFACEMETHODIMP CFaceProvider::QueryInterface(REFIID riid, void** ppv)
 IFACEMETHODIMP CFaceProvider::SetUsageScenario(
     CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, DWORD /*dwFlags*/)
 {
-    switch (cpus)
+    if ((cpus != CPUS_LOGON && cpus != CPUS_UNLOCK_WORKSTATION) || IsRemoteSession()
+        || !IsUsageScenarioEnabled(cpus))
     {
-    case CPUS_LOGON:
-    case CPUS_UNLOCK_WORKSTATION:
-        if (IsRemoteSession() || !IsUsageScenarioEnabled(cpus))
-        {
-            _ReleaseEnumeratedCredentials();
-            return E_NOTIMPL;
-        }
-        if (!_pCredential)
-        {
-            _CreateEnumeratedCredential(cpus);
-        }
-        return S_OK;
-    default:
+        _cpus = CPUS_INVALID;
+        _ReleaseEnumeratedCredentials();
         return E_NOTIMPL;
     }
+    if (_cpus != cpus) _ReleaseEnumeratedCredentials();
+    _cpus = cpus;
+    return S_OK;
 }
 
 // 本 Provider 只枚举自己的磁贴,不处理外部反序列化。
@@ -358,22 +414,84 @@ IFACEMETHODIMP CFaceProvider::GetFieldDescriptorAt(
 IFACEMETHODIMP CFaceProvider::GetCredentialCount(
     DWORD* pdwCount, DWORD* pdwDefault, BOOL* pbAutoLogonWithDefault)
 {
-    *pdwCount = _pCredential ? 1 : 0;
-    *pdwDefault = 0;
-    // 识别通过后 SignalAutoLogon 置位,LogonUI 据此自动调 GetSerialization 完成提交
-    *pbAutoLogonWithDefault = _autoLogon && _autoLogon->IsRequested()
-        && _pCredential && _pCredential->HasReadyResult() ? TRUE : FALSE;
+    if (!pdwCount || !pdwDefault || !pbAutoLogonWithDefault) return E_POINTER;
+    *pdwCount = 0;
+    *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
+    *pbAutoLogonWithDefault = FALSE;
+    if (_cpus == CPUS_INVALID || !_autoLogon) return S_OK;
+    if (_credentials.empty())
+    {
+        try
+        {
+            _credentials.reserve(_sids.size());
+            for (const auto& sid : _sids)
+            {
+                auto* tile = new (std::nothrow) CFaceCredential();
+                if (!tile) { _ReleaseEnumeratedCredentials(); return E_OUTOFMEMORY; }
+                _credentials.push_back(tile);
+                HRESULT hr = tile->Initialize(_cpus, _autoLogon, sid);
+                if (FAILED(hr)) { _ReleaseEnumeratedCredentials(); return hr; }
+                tile->SetSignInState(_signInVisible, false);
+            }
+        }
+        catch (const std::bad_alloc&) { _ReleaseEnumeratedCredentials(); return E_OUTOFMEMORY; }
+    }
+    *pdwCount = static_cast<DWORD>(_credentials.size());
+    if (*pdwCount == 1) *pdwDefault = 0;
+    if (_autoLogon->IsRequested())
+    {
+        for (DWORD i = 0; i < *pdwCount; ++i)
+        {
+            if (_credentials[i]->OfferDefault())
+            {
+                *pdwDefault = i;
+                *pbAutoLogonWithDefault = TRUE;
+                break;
+            }
+        }
+    }
     return S_OK;
 }
 
-IFACEMETHODIMP CFaceProvider::GetCredentialAt(
-    DWORD dwIndex, ICredentialProviderCredential** ppcpc)
+IFACEMETHODIMP CFaceProvider::GetCredentialAt(DWORD index, ICredentialProviderCredential** result)
 {
-    if (dwIndex == 0 && _pCredential && ppcpc)
+    if (!result) return E_POINTER;
+    *result = nullptr;
+    return index < _credentials.size() ? _credentials[index]->QueryInterface(IID_PPV_ARGS(result)) : E_INVALIDARG;
+}
+
+IFACEMETHODIMP CFaceProvider::SetUserArray(ICredentialProviderUserArray* users)
+{
+    std::vector<std::wstring> sids;
+    DWORD count = 0;
+    HRESULT hr = users ? users->GetCount(&count) : S_OK;
+    try
     {
-        return _pCredential->QueryInterface(IID_PPV_ARGS(ppcpc));
+        for (DWORD i = 0; SUCCEEDED(hr) && i < count; ++i)
+        {
+            ICredentialProviderUser* user = nullptr;
+            hr = users->GetAt(i, &user);
+            if (FAILED(hr) || !user) { hr = E_UNEXPECTED; break; }
+            PWSTR sid = nullptr;
+            HRESULT sidHr = user->GetSid(&sid);
+            user->Release();
+            std::wstring id;
+            if (SUCCEEDED(sidHr) && sid) id.assign(sid);
+            CoTaskMemFree(sid);
+            std::wstring name, domain;
+            if (LocalAccountForSid(id, name, domain)
+                && std::find(sids.begin(), sids.end(), id) == sids.end())
+                sids.push_back(std::move(id));
+        }
     }
-    return E_INVALIDARG;
+    catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
+    if (FAILED(hr)) sids.clear();
+    if (!std::is_permutation(sids.begin(), sids.end(), _sids.begin(), _sids.end()))
+    {
+        _ReleaseEnumeratedCredentials();
+        _sids.swap(sids);
+    }
+    return hr;
 }
 
 IFACEMETHODIMP CFaceProvider::SetDisplayState(DWORD flags)
@@ -387,35 +505,21 @@ IFACEMETHODIMP CFaceProvider::SetDisplayState(DWORD flags)
     _sawLockCover = _sawLockCover || (flags & curtain) != 0;
     _signInVisible = _sawLockCover && (flags & (awake | providerVisible)) == (awake | providerVisible)
         && !(flags & (curtain | curtainMoving | shuttingDown));
-    if (_pCredential)
-        _pCredential->SetSignInState(_signInVisible, (flags & (curtain | shuttingDown)) != 0);
+    const bool ended = (flags & (curtain | shuttingDown)) != 0;
+    for (auto* tile : _credentials)
+        tile->SetSignInState(_signInVisible, ended);
+    if (ended && _autoLogon) _autoLogon->ResetScanStart();
     return S_OK;
-}
-
-void CFaceProvider::_CreateEnumeratedCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus)
-{
-    _ReleaseEnumeratedCredentials();
-    _pCredential = new (std::nothrow) CFaceCredential();
-    if (_pCredential)
-    {
-        if (!_autoLogon || FAILED(_pCredential->Initialize(cpus, _autoLogon)))
-        {
-            _ReleaseEnumeratedCredentials();
-        }
-        else
-        {
-            _pCredential->SetSignInState(_signInVisible, false);
-        }
-    }
 }
 
 void CFaceProvider::_ReleaseEnumeratedCredentials()
 {
-    if (_pCredential)
+    for (auto* tile : _credentials)
     {
-        _pCredential->Release();
-        _pCredential = nullptr;
+        tile->Retire();
+        tile->Release();
     }
+    _credentials.clear();
 }
 
 HRESULT CFaceProvider_CreateInstance(REFIID riid, void** ppv)

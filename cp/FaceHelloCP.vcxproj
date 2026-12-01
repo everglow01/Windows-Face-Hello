@@ -43,7 +43,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <ModuleDefinitionFile>FaceHelloCP.def</ModuleDefinitionFile>
-      <AdditionalDependencies>Shlwapi.lib;Ole32.lib;User32.lib;Gdi32.lib;Advapi32.lib;Secur32.lib;Windowscodecs.lib;Wtsapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>Shlwapi.lib;Ole32.lib;User32.lib;Gdi32.lib;Advapi32.lib;Secur32.lib;Windowscodecs.lib;Wtsapi32.lib;WindowsApp.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -64,6 +64,8 @@
     <ClCompile Include="CFaceProvider.cpp" />
     <ClCompile Include="CFaceCredential.cpp" />
     <ClCompile Include="PipeClient.cpp" />
+    <ClCompile Include="ScanProtocol.cpp" />
+    <ClCompile Include="LocalAccount.cpp" />
     <ClCompile Include="CredVault.cpp" />
     <ClCompile Include="KerbHelpers.cpp" />
   </ItemGroup>
@@ -75,10 +77,12 @@
     <ClInclude Include="CFaceCredential.h" />
     <ClInclude Include="PipeClient.h" />
     <ClInclude Include="CredVault.h" />
+    <ClInclude Include="LocalAccount.h" />
     <ClInclude Include="KerbHelpers.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="FaceHelloCP.def" />
+    <ResourceCompile Include="FaceHelloCP.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -8,5 +8,5 @@
 namespace CredVault
 {
     // 成功返回 true 且 outPassword 为明文密码;不存在/无权限返回 false。
-    bool RetrievePassword(const std::wstring& user, std::wstring& outPassword);
+    bool RetrievePassword(const std::wstring& user, const std::wstring& secretId, std::wstring& outPassword);
 }

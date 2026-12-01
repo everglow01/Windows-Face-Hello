@@ -29,7 +29,7 @@ def setup_scan(tmp_path, monkeypatch):
     detector = FakeDetector(face=FakeFace(unit_vec(1)))
     runner = service._AuthRunner()
     monkeypatch.setattr(service, "_runner", runner)
-    monkeypatch.setattr(account_links, "account_for_sid", ACCOUNTS.get)
+    monkeypatch.setattr(account_links, "account_for_sid", lambda sid, **kw: ACCOUNTS.get(sid))
     monkeypatch.setattr(camera.Camera, "open", lambda self, timeout_s: None)
     monkeypatch.setattr(camera.Camera, "read", lambda self: np.zeros((16, 16, 3), dtype=np.uint8))
     return store, runner, detector
@@ -107,7 +107,7 @@ def test_unknown_pending_and_recreated_accounts_never_open_camera(setup_scan, mo
         save([replace(link, pending=True)])
     for sid, name in ((WORK, "Work"), (UNKNOWN, "Home"), (UNKNOWN, "Work"), (UNKNOWN, "Missing")):
         account = account_links.LocalAccount(name, sid)
-        monkeypatch.setattr(account_links, "account_for_sid", lambda _sid: account)
+        monkeypatch.setattr(account_links, "account_for_sid", lambda _sid, **kw: account)
         ids = start(setup_scan, sid)
         wait(setup_scan)
         assert not request(setup_scan, "auth_poll", **ids)["success"]
@@ -158,7 +158,7 @@ def test_completed_result_rechecks_binding_and_freshness(setup_scan, monkeypatch
     elif change == "remove_store":
         store.path.unlink()
     elif change == "rename":
-        monkeypatch.setattr(account_links, "account_for_sid", lambda sid: account_links.LocalAccount("New", sid))
+        monkeypatch.setattr(account_links, "account_for_sid", lambda sid, **kw: account_links.LocalAccount("New", sid))
     else:
         runner._active.finished_at -= service._RESULT_TTL_S + 1
     resp = request(setup_scan, "auth_poll", **ids)
@@ -238,3 +238,21 @@ def test_cli_does_not_start_unscoped_scan_on_old_service(monkeypatch):
     monkeypatch.setattr(auth_client, "call", old_service)
     assert auth_client.main(["scan", WORK]) == 1
     assert calls == [{"cmd": "ping"}]
+
+
+def test_connected_sam_account_is_only_supported_for_independent_profile(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.add_profile("Home", unit_vec(1))
+    w = account_links.win32security
+    monkeypatch.setattr(w, "ConvertStringSidToSid", lambda sid: sid)
+    monkeypatch.setattr(w, "LookupAccountSid", lambda server, sid: ("Home", "PC", w.SidTypeUser))
+    monkeypatch.setattr(account_links.win32api, "GetComputerName", lambda: "PC")
+    monkeypatch.setattr(account_links, "lookup_local_user", lambda name: (name, HOME))
+    def connected_account(_name):
+        raise account_links.LinkError("link_local_only")
+    monkeypatch.setattr(account_links, "local_account", connected_account)
+    assert account_links.login_target(store, HOME).account.name == "Home"
+    assert account_links.login_target(store, OTHER) is None
+    with store.edit_links() as save:
+        save([AccountLink(store.list_profiles()[0].person_id, HOME, WORK, "Work", "a"*32, pending=False)])
+    assert account_links.login_target(store, HOME) is None
