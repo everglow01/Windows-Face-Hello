@@ -27,6 +27,8 @@ _SECRET_ASSIGNMENT = re.compile(
 )
 # 文本里出现的任意 URL(含格式错误的),导出前遮蔽 userinfo / 查询参数值 / fragment
 _URL_IN_TEXT = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S+")
+# The service records the current SAM name, including renamed or since-unlinked accounts.
+_AUTH_LOG_USER = re.compile(r"\buser=([^\r\n]+?) similarity=")
 
 
 @dataclass
@@ -359,13 +361,14 @@ def read_service_log(path: Path | None = None) -> ServiceLogSnapshot:
 def redact_diagnostics_text(text: str, users: list[str]) -> str:
     """对外导出前遮蔽 URL 内凭据、用户名和意外出现的凭据赋值。"""
     redacted = _URL_IN_TEXT.sub(lambda m: mask_url(m.group(0)), text)
+    redacted = _SECRET_ASSIGNMENT.sub(r"\1\2<redacted>", redacted)
     unique_users = sorted(
         {str(user).strip() for user in users if str(user).strip()},
         key=lambda value: (-len(value), value.casefold()),
     )
     for index, user in enumerate(unique_users, start=1):
         redacted = re.sub(re.escape(user), f"<user-{index}>", redacted, flags=re.IGNORECASE)
-    return _SECRET_ASSIGNMENT.sub(r"\1\2<redacted>", redacted)
+    return redacted
 
 
 def export_diagnostic_bundle(
@@ -378,10 +381,7 @@ def export_diagnostic_bundle(
     """导出固定白名单诊断 ZIP；不扫描 data 目录，不包含人脸库或图片。"""
     data_dir = data_dir or config.DATA_DIR
     users = [report.user, *(profile_names or [])]
-    report_text = redact_diagnostics_text(report.to_text(lang), users)
-    entries: list[tuple[str, bytes]] = [
-        ("diagnostics.txt", report_text.encode("utf-8")),
-    ]
+    entries = [("diagnostics.txt", report.to_text(lang))]
     for name in _LOG_NAMES:
         path = data_dir / name
         try:
@@ -390,9 +390,8 @@ def export_diagnostic_bundle(
             if name == "service.log":
                 raise
             continue
-        entries.append(
-            (f"logs/{name}", redact_diagnostics_text(content, users).encode("utf-8"))
-        )
+        users.extend(_AUTH_LOG_USER.findall(content))
+        entries.append((f"logs/{name}", content))
 
     target = target.with_suffix(".zip") if target.suffix.lower() != ".zip" else target
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -400,7 +399,7 @@ def export_diagnostic_bundle(
     try:
         with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name, content in entries:
-                archive.writestr(name, content)
+                archive.writestr(name, redact_diagnostics_text(content, users))
         os.replace(temp, target)
     finally:
         temp.unlink(missing_ok=True)

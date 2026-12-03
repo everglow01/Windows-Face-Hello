@@ -1947,14 +1947,18 @@ class ServiceTab(QWidget):
         if not selected:
             return
         try:
-            profiles = [profile.name for profile in self.store.list_profiles()]
+            stores = [self.store]
+            if not self.store.is_current():
+                stores.append(FaceStore(self.store.path).load())
+            names = [p.name for store in stores for p in store.list_profiles()]
+            names.extend(link.target_name for store in stores for link in store.account_links)
             path = export_diagnostic_bundle(
                 Path(selected),
                 self.diag_report,
                 self.store.get_settings().get("language", "zh"),
-                profile_names=profiles,
+                profile_names=names,
             )
-        except (OSError, ValueError) as exc:
+        except Exception as exc:  # The latest store may also fail decryption or legacy decoding.
             QMessageBox.warning(
                 self, tr("diag_export"), tr("diag_export_fail", e=exc)
             )

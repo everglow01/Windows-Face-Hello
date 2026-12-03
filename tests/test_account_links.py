@@ -259,3 +259,46 @@ def test_enrollment_page_links_and_unlinks_through_dialog(gallery, monkeypatch):
     tab._manage_links()
     assert len(seen) == 1 and not warnings
     tab.close()
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_export_hides_linked_and_historical_accounts(gallery, monkeypatch, tmp_path, unreadable):
+    import zipfile
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from app import main
+    from face_hello import diagnostics
+
+    store, person, _ = gallery
+    console_store = FaceStore(store.path).load()
+    bind(store, person)
+    link, = store.account_links
+    with store.edit_links() as save:
+        save([link, replace(link, target_sid="S-1-5-21-1-2-3-1003", target_name="Spare Desk",
+                            secret_id="b" * 32, pending=True)])
+    report = diagnostics.DiagnosticReport(datetime(2026, 1, 1), "development", "Admin", False)
+    report.items.append(diagnostics.DiagnosticItem("Accounts", "ok", "Home WORK Spare Desk Old Alias"))
+    for i, name in enumerate(("service.log", "service.log.1", "service.log.2", "service.log.3")):
+        (tmp_path / name).write_text(f"{i}: work Spare Desk Old Alias\n", encoding="utf-8")
+    with (tmp_path / "service.log.3").open("a", encoding="utf-8") as log:
+        log.write("认证通过 user=Old Alias similarity=0.9876\n")
+        log.write("认证通过 user=Pass similarity=0.7890\npassword=fixture-value\n")
+    output = tmp_path / "report.zip"
+    monkeypatch.setattr(diagnostics.config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(main.QFileDialog, "getSaveFileName", lambda *_: (str(output), ""))
+    monkeypatch.setattr(main.QMessageBox, "information", lambda *_: None)
+    warnings = []
+    monkeypatch.setattr(main.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
+    if unreadable:
+        store.path.write_bytes(b"invalid gallery")
+    main.ServiceTab._export_diagnostics(SimpleNamespace(store=console_store, diag_report=report))
+    if unreadable:
+        assert warnings and not output.exists()
+        return
+    with zipfile.ZipFile(output) as bundle:
+        assert len(bundle.namelist()) == 5
+        for name in bundle.namelist():
+            content = bundle.read(name).decode().casefold()
+            assert not any(user in content for user in ("home", "work", "spare desk", "old alias", "fixture-value"))
+        assert "similarity=0.9876" in bundle.read("logs/service.log.3").decode()
