@@ -73,6 +73,8 @@ chinesesimplified.InstallFailedHeading=安装未完成
 chinesesimplified.InstallFailedBody=FaceHello 配置或验收失败。请查看错误信息和安装日志，保留恢复备份及验收基线。
 english.InstallFailedHeading=Installation incomplete
 english.InstallFailedBody=FaceHello configuration or acceptance failed. Review the error and setup log; keep any recovery backup and acceptance baseline.
+chinesesimplified.UnsafeInstallDir=无法确认安装位置安全。请使用默认位置或受保护的专用目录；升级请使用原安装目录。
+english.UnsafeInstallDir=Choose the default location or a protected application folder. For an upgrade, use the original installation folder.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -83,6 +85,8 @@ Name: "{commonappdata}\FaceHello"; Permissions: admins-full system-full
 Name: "{commonappdata}\FaceHello\data"; Permissions: admins-full system-full
 
 [Files]
+; Extract only to Setup's private directory. The destination is not trusted yet.
+Source: "{#BuildDir}\..\FaceHelloPathCheck.exe"; Flags: dontcopy
 ; 便携包整目录原样拷入安装根(含 python\、models\、face_hello\、app\、版本化 CP DLL)
 Source: "{#BuildDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
@@ -358,6 +362,33 @@ begin
     RegKeyExists(HKLM64, CPTile);
 end;
 
+function CheckInstallLocation(): String;
+var
+  PreviousDir, Mode, Checker, Report: String;
+  Lines: TArrayOfString;
+  ResultCode: Integer;
+begin
+  Result := CustomMessage('UnsafeInstallDir');
+  Mode := 'new';
+  if RegQueryStringValue(HKLM64,
+    'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{A4E1F0D2-7C3B-4E5A-9F18-2B6C0D5E3A77}_is1',
+    'Inno Setup: App Path', PreviousDir) then begin
+    if CompareText(PreviousDir, ExpandConstant('{app}')) <> 0 then exit;
+    Mode := 'upgrade';
+  end else if ServiceExisted then exit;
+  Checker := ExpandConstant('{tmp}\FaceHelloPathCheck.exe');
+  Report := ExpandConstant('{tmp}\path-check.txt');
+  if not FileExists(Checker) then ExtractTemporaryFile('FaceHelloPathCheck.exe');
+  DeleteFile(Report);
+  if Exec(Checker, '"' + ExpandConstant('{app}') + '" ' + Mode + ' "' +
+    ExpandConstant('{commonappdata}\FaceHello\upgrade-backups') + '" "' + Report + '"',
+    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    Result := ''
+  else if LoadStringsFromFile(Report, Lines) then begin
+    if GetArrayLength(Lines) > 0 then Result := Result + #13#10 + Lines[0];
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -367,6 +398,11 @@ begin
     exit;
   end;
   ServiceExisted := ServiceExists();
+  Result := CheckInstallLocation();
+  if Result <> '' then begin
+    Log(Result);
+    exit;
+  end;
   ServiceWasRunning := ServiceExisted and ServiceRunning();
   if ServiceExisted and not CapturePreviousCP() then
     Result := '无法确认原刷脸磁贴及其安装目录，安装尚未修改文件。'

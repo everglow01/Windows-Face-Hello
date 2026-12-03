@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from scripts import build_release
 
 
 INSTALLER = Path(__file__).resolve().parents[1] / "installer" / "FaceHello.iss"
@@ -32,8 +33,63 @@ def test_production_installer_compiles(tmp_path, compiler):
     payload = tmp_path / "payload"
     payload.mkdir()
     (payload / "sample.txt").write_text("sample")
+    build_release.build_path_check(tmp_path / "FaceHelloPathCheck.exe")
     subprocess.run([compiler, "/Q", f"/DBuildDir={payload}", f"/O{tmp_path}", str(INSTALLER)],
                    check=True, timeout=90)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows install path permissions")
+def test_install_path_preflight(tmp_path):
+    checker = tmp_path / "FaceHelloPathCheck.exe"
+    build_release.build_path_check(checker)
+    target = tmp_path / "existing"
+    target.mkdir()
+    note = target / "note.txt"
+    note.write_text("keep")
+    report = tmp_path / "detail"
+    run = subprocess.run([checker, target, "new", tmp_path / "backup", report], timeout=30)
+    assert run.returncode != 0 and report.read_text(encoding="utf-16")
+    assert note.read_text() == "keep" and not (tmp_path / "backup").exists()
+
+    # Exercise actual default Windows ancestors read-only and isolate the ACL policy
+    # from the current user's privileges using synthetic security descriptors.
+    probe = tmp_path / "AclTests.cs"
+    probe.write_text(r"""
+using System;
+using System.IO;
+using System.Security.AccessControl;
+class AclTests {
+    static void Check(string sddl, bool ancestor, bool commonData, bool expected) {
+        if (CheckInstallPath.SafeAcl(new RawSecurityDescriptor(sddl), ancestor, commonData) != expected)
+            throw new Exception(sddl);
+    }
+    static void Main() {
+        Check("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)", false, false, true);
+        Check("O:BUD:P(A;;GR;;;BU)", false, false, false);
+        Check("O:BAD:P(A;;GW;;;AU)", false, false, false);
+        Check("O:BAD:P(A;OICIIO;GW;;;BU)", false, false, false);
+        Check("O:BAD:P(A;;0x00000004;;;AU)", true, false, true);
+        Check("O:BAD:P(A;;0x00000040;;;AU)", true, true, false);
+        Check("O:BAD:P(A;;WD;;;AU)", true, true, false);
+        foreach (var folder in new[] { Environment.SpecialFolder.ProgramFiles,
+                                       Environment.SpecialFolder.CommonApplicationData }) {
+            var dir = new DirectoryInfo(Environment.GetFolderPath(folder));
+            bool commonData = folder == Environment.SpecialFolder.CommonApplicationData;
+            while (dir != null) {
+                var sd = dir.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+                if (!CheckInstallPath.SafeAcl(new RawSecurityDescriptor(sd.GetSecurityDescriptorBinaryForm(), 0),
+                                              true, commonData)) throw new Exception(dir.FullName);
+                dir = dir.Parent;
+                commonData = false;
+            }
+        }
+    }
+}""", encoding="ascii")
+    csc = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    exe = tmp_path / "AclTests.exe"
+    subprocess.run([csc, "/nologo", "/main:AclTests", f"/out:{exe}",
+                    INSTALLER.parent / "CheckInstallPath.cs", probe], check=True, timeout=30)
+    subprocess.run([exe], check=True, timeout=30)
 
 
 def test_uninstall_preserves_untracked_files_after_upgrade(tmp_path, compiler):

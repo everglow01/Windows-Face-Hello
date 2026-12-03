@@ -287,10 +287,17 @@ def step_smoke() -> None:
     run(PYDIR / "python.exe", ROOT / "scripts" / "release_smoke.py", BUILD, env=env)
 
 
+def build_path_check(output: Path) -> None:
+    compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    run(compiler, "/nologo", "/optimize+", "/platform:x64", f"/out:{output}",
+        ROOT / "installer" / "CheckInstallPath.cs")
+
+
 def main() -> None:
     version = _release_version()
     print(f"=== build_release {version} -> {BUILD} ===", flush=True)
     step_prepare_build()
+    build_path_check(BUILD.parent / "FaceHelloPathCheck.exe")
     step_build_dll()
     step_sign_dll()
     signer_certificate = _export_signing_certificate()
