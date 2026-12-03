@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 
 from . import config
-from .platform_backend import lookup_local_user, protect as _protect, unprotect as _unprotect
+from .platform_backend import lookup_local_user, protect as _protect, same_account_name, unprotect as _unprotect
 
 _FORMAT_MAGIC = b"FACEHELLO2\n"
 _MAX_STORE_BYTES = 16 * 1024 * 1024
@@ -333,9 +333,8 @@ class FaceStore:
     def profile_protected(self, name: str) -> bool:
         if not self.account_links:
             return False
-        folded = name.casefold()
-        people = {p["person_id"] for p in self._data["profiles"] if p["name"].casefold() == folded}
-        if any(link.person_id in people or link.target_name.casefold() == folded
+        people = {p.person_id for p in self.list_profiles(account_name=name)}
+        if any(link.person_id in people or same_account_name(link.target_name, name)
                for link in self.account_links):
             return True
         try:
@@ -367,16 +366,23 @@ class FaceStore:
         replace=False:同名追加一条模板(补录角度),超过 max_templates_per_name 按 FIFO 丢最早。"""
         if self.profile_protected(name):
             raise ValueError("unlink accounts before changing face templates")
-        person_id = next((p.get("person_id") or _legacy_person_id(name)
-                          for p in self._data["profiles"] if p["name"] == name), None)
+        matches = self.list_profiles(account_name=name)
+        spellings = {p.name for p in matches}
+        if not replace and len(spellings) > 1:
+            raise ValueError("re-enroll to replace conflicting profiles")
+        if matches:
+            name = matches[0].name
+            person_id = matches[0].person_id
+        else:
+            person_id = uuid.uuid4().hex
         if renew_days is None:
             renew_days = self.get_settings()["renew_days"]
         if replace:
-            self._data["profiles"] = [p for p in self._data["profiles"] if p["name"] != name]
+            self._data["profiles"] = [p for p in self._data["profiles"] if p["name"] not in spellings]
         self._data["profiles"].append(
             {
                 "name": name,
-                "person_id": person_id or uuid.uuid4().hex,
+                "person_id": person_id,
                 "embedding": np.asarray(embedding, dtype=np.float32),
                 "enroll_date": _dt.date.today(),
                 "renew_days": int(renew_days),
@@ -422,7 +428,7 @@ class FaceStore:
         if 0 <= index < len(positions):
             self._data["profiles"][positions[index]]["label"] = _clean_label(label)
 
-    def list_profiles(self) -> list[Profile]:
+    def list_profiles(self, *, account_name: str | None = None) -> list[Profile]:
         return [
             Profile(
                 name=p["name"],
@@ -433,6 +439,7 @@ class FaceStore:
                 person_id=p.get("person_id") or _legacy_person_id(p["name"]),
             )
             for p in self._data["profiles"]
+            if account_name is None or same_account_name(p["name"], account_name)
         ]
 
     def embeddings(self) -> list[np.ndarray]:

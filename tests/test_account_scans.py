@@ -99,6 +99,59 @@ def test_old_dll_only_accepts_independent_profiles(setup_scan):
             assert resp["user"] == "Other"
 
 
+@pytest.mark.parametrize("replace_templates", [True, False])
+def test_case_only_enrollment_keeps_selected_account(setup_scan, replace_templates):
+    store, _, detector = setup_scan
+    original = account_links.login_target(store, OTHER)
+    detector.face = FakeFace(unit_vec(0, 0, 1))
+    with store.edit_profiles():
+        store.add_profile("oTHER", detector.face.embedding, replace=replace_templates)
+
+    ids = start(setup_scan, OTHER)
+    wait(setup_scan)
+    result = request(setup_scan, "auth_poll", **ids)
+    assert result["success"] and result["user"] == "Other"
+    assert account_links.login_target(store, OTHER) == original
+    profiles = [p for p in store.list_profiles() if p.person_id == original.person_id]
+    assert [p.name for p in profiles] == ["Other"] * (1 if replace_templates else 2)
+
+
+def test_explicit_reenrollment_repairs_old_case_collision(setup_scan):
+    store, _, detector = setup_scan
+    original = account_links.login_target(store, OTHER)
+    old = next(p for p in store._data["profiles"] if p["name"] == "Other")
+    # An older writer created a second, independent identity with this spelling.
+    store._data["profiles"].append({**old, "name": "OTHER", "person_id": "b" * 32})
+    store.save()
+    assert account_links.login_target(store.load(), OTHER) is None
+    before = store.path.read_bytes()
+    with pytest.raises(ValueError), store.edit_profiles():
+        store.add_profile("other", unit_vec(0, 0, 1), replace=False)
+    assert store.path.read_bytes() == before
+
+    detector.face = FakeFace(unit_vec(0, 0, 1))
+    with store.edit_profiles():
+        store.add_profile("other", detector.face.embedding)
+    ids = start(setup_scan, OTHER)
+    wait(setup_scan)
+    assert request(setup_scan, "auth_poll", **ids)["success"]
+    assert account_links.login_target(store, OTHER) == original
+    assert [p.name for p in store.list_profiles()] == ["Home", "Home", "Other"]
+
+
+def test_different_windows_names_keep_separate_profiles(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.add_profile("Straße", unit_vec(1))
+    store.add_profile("STRASSE", unit_vec(0, 1))
+    first, second = store.list_profiles()
+    assert first.person_id != second.person_id
+    accounts = {HOME: account_links.LocalAccount("straße", HOME),
+                OTHER: account_links.LocalAccount("Strasse", OTHER)}
+    monkeypatch.setattr(account_links, "account_for_sid", lambda sid, **kw: accounts[sid])
+    assert account_links.login_target(store, HOME).person_id == first.person_id
+    assert account_links.login_target(store, OTHER).person_id == second.person_id
+
+
 def test_unknown_pending_and_recreated_accounts_never_open_camera(setup_scan, monkeypatch):
     store, runner, detector = setup_scan
     monkeypatch.setattr(camera.Camera, "open", lambda *a, **kw: pytest.fail("unexpected camera access"))

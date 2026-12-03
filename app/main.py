@@ -667,9 +667,12 @@ class EnrollTab(QWidget):
         self.refresh()
 
     def _update_enroll_actions(self) -> None:
-        existing = self.name_edit.text().strip() in self._profile_names
-        self.append_btn.setVisible(existing)
-        self.start_btn.setText(tr("replace_enroll" if existing else "start_enroll"))
+        profiles = self.store.list_profiles(account_name=self.name_edit.text().strip())
+        existing = bool(profiles)
+        conflict = len({p.person_id for p in profiles}) > 1
+        self.append_btn.setVisible(existing and not conflict)
+        action = "replace_conflicting_templates" if conflict else "replace_enroll"
+        self.start_btn.setText(tr(action if existing else "start_enroll"))
         self.start_btn.setObjectName("replaceEnroll" if existing else "enrollPrimary")
         self.start_btn.setIcon(QIcon() if existing else console_icon("camera", ON_ACCENT, 17))
         self.start_btn.style().unpolish(self.start_btn)
@@ -728,7 +731,7 @@ class EnrollTab(QWidget):
             return
         self.refresh()  # 录入完即时刷新本页用户表
         if self._append:
-            n = sum(1 for p in self.store.list_profiles() if p.name == name)
+            n = len(self.store.list_profiles(account_name=name))
             self.status.setText(tr("enroll_appended", name=name, n=n))
         else:
             self.status.setText(tr("enrolled_ok", name=name))
@@ -761,7 +764,6 @@ class EnrollTab(QWidget):
         self.del_btn.setVisible(has_profiles)
         self.manage_btn.setVisible(has_profiles)
         self.links_btn.setVisible(has_profiles)
-        self._profile_names = set(groups)
         self._update_enroll_actions()
         self._update_profile_actions()
 

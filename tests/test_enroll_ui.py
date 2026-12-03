@@ -72,3 +72,14 @@ def test_enroll_buttons_save_only_on_accept(qapp, tmp_path, monkeypatch, append,
         assert store.path.read_bytes() == before
     else:
         np.testing.assert_allclose(saved[-1].embedding, face.embedding)
+
+
+def test_old_case_collision_shows_explicit_replacement(qapp, tmp_path):
+    store = make_store(tmp_path)
+    store.add_profile("DeskUser", unit_vec(1))
+    old, = store._data["profiles"]
+    store._data["profiles"].append({**old, "name": "DESKUSER", "person_id": "a" * 32})
+    tab = main.EnrollTab(object(), store)
+    tab.name_edit.setText("deskuser")
+    assert tab.append_btn.isHidden()
+    assert tab.start_btn.text() == main.tr("replace_conflicting_templates")

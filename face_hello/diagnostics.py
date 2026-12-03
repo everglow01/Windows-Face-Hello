@@ -172,12 +172,16 @@ def _check_store(report: DiagnosticReport, lang: str, user: str) -> None:
         _add(report, lang, "diag_item_store", STATUS_FAIL, t("diag_store_empty", lang),
              "diag_advice_enroll_current_user")
         return
-    if user not in names:
+    people = {p.person_id for p in store.list_profiles(account_name=user)}
+    if not people:
         _add(
             report, lang, "diag_item_store", STATUS_FAIL,
             t("diag_store_missing_user", lang, user=user, users=", ".join(names)),
             "diag_advice_enroll_current_user",
         )
+        return
+    if len(people) > 1:
+        _add(report, lang, "diag_item_store", STATUS_FAIL, t("diag_store_conflict", lang, user=user))
         return
     _add(
         report, lang, "diag_item_store", STATUS_OK,

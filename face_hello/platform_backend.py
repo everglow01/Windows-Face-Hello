@@ -87,6 +87,17 @@ def current_user() -> str:
     return getpass.getuser()
 
 
+def same_account_name(left: str, right: str) -> bool:
+    """Match SAM names using the same ordinal comparison as the sign-in tile."""
+    if left == right:
+        return True
+    if not IS_WINDOWS or "\0" in left or "\0" in right:
+        return False
+    import ctypes
+
+    return ctypes.windll.kernel32.CompareStringOrdinal(left, -1, right, -1, True) == 2  # CSTR_EQUAL
+
+
 def lookup_local_user(name: str) -> tuple[str, str] | None:
     """Return the canonical SAM name and SID on this computer, including after a rename."""
     if not IS_WINDOWS or not name or any(ch in name for ch in ("\\", "/", "\0")):

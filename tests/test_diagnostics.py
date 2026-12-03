@@ -7,12 +7,30 @@ from datetime import datetime
 
 import pytest
 
+from conftest import make_store, unit_vec
 from face_hello import diagnostics
 from face_hello.diagnostics import DiagnosticItem, DiagnosticReport
 
 
 def _report() -> DiagnosticReport:
     return DiagnosticReport(datetime(2026, 7, 3, 10, 0, 0), "development", "owen", False)
+
+
+def test_store_check_distinguishes_case_variants_from_conflicts(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.add_profile("Owen", unit_vec(1))
+    store.save()
+    monkeypatch.setattr(diagnostics, "FaceStore", lambda: store)
+    report = _report()
+    diagnostics._check_store(report, "en", "owen")
+    assert report.items[-1].status == diagnostics.STATUS_OK
+
+    old, = store._data["profiles"]
+    store._data["profiles"].append({**old, "name": "OWEN", "person_id": "a" * 32})
+    store.save()
+    diagnostics._check_store(report, "en", "owen")
+    assert report.items[-1].status == diagnostics.STATUS_FAIL
+    assert report.items[-1].detail == diagnostics.t("diag_store_conflict", "en", user="owen")
 
 
 def test_diagnostic_report_text_is_stable() -> None:

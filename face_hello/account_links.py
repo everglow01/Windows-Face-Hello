@@ -11,7 +11,7 @@ import win32security
 import win32ts
 
 from . import cred_vault
-from .platform_backend import lookup_local_user
+from .platform_backend import lookup_local_user, same_account_name
 from .store import AccountLink, FaceStore
 
 
@@ -62,9 +62,8 @@ def login_target(store: FaceStore, sid: str) -> LoginTarget | None:
             return LoginTarget(account, link.person_id)
     # An older, independent profile only has a SAM name. A shared profile or a
     # reserved target name must never be reclaimed by a new account with that name.
-    name = account.name.casefold()
-    people = {p.person_id for p in store.list_profiles() if p.name.casefold() == name}
-    if len(people) != 1 or any(link.person_id in people or link.target_name.casefold() == name
+    people = {p.person_id for p in store.list_profiles(account_name=account.name)}
+    if len(people) != 1 or any(link.person_id in people or same_account_name(link.target_name, account.name)
                                for link in store.account_links):
         return None
     return LoginTarget(account, people.pop())
@@ -135,8 +134,7 @@ def _owner(store: FaceStore, person_id: str) -> LocalAccount:
     if existing:
         permitted = existing == {owner.sid}
     else:
-        matching = {p.person_id for p in store.list_profiles()
-                    if p.name.casefold() == owner.name.casefold()}
+        matching = {p.person_id for p in store.list_profiles(account_name=owner.name)}
         permitted = matching == {person_id}
     if not permitted:
         raise LinkError("link_wrong_owner")
@@ -154,7 +152,7 @@ def link_account(store: FaceStore, person_id: str, owner_password: str,
             for link in links
         ):
             raise LinkError("link_already_used")
-        if any(p.name.casefold() == target.name.casefold() for p in store.list_profiles()):
+        if store.list_profiles(account_name=target.name):
             raise LinkError("link_existing_profile")
         verify(owner, owner_password)
         verify(target, target_password)

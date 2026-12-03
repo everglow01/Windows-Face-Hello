@@ -156,12 +156,14 @@ def test_enroll_actions_follow_account_and_capture_state(qapp, tmp_path, monkeyp
     assert tab.name_edit.isReadOnly()
     assert tab.preview.currentWidget() is tab.preview.live
     tab.worker.finished_ok.emit(unit_vec(1.0))
+    tab.name_edit.setText("EXAMPLE")
     assert not tab.name_edit.isReadOnly() and not tab.append_btn.isHidden()
     assert tab.start_btn.text() == app_main.tr("replace_enroll")
     assert tab.preview.currentWidget() is not tab.preview.live
     tab.append_btn.click()
     tab.worker.finished_ok.emit(unit_vec(1.0))
     assert len(store.list_profiles()) == 2
+    assert tab.status.text() == app_main.tr("enroll_appended", name="EXAMPLE", n=2)
     tab.name_edit.setText("another")
     assert tab.append_btn.isHidden()
     assert tab.start_btn.text() == app_main.tr("start_enroll")
