@@ -4,6 +4,7 @@ AuthSession 为逐帧状态机,供 Qt(QTimer/线程)或 CLI 循环驱动。
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 
@@ -12,6 +13,19 @@ from .i18n import t
 from .liveness import FaceMeshTracker, LivenessSession
 from .matcher import best_match_with_margin
 from .store import FaceStore
+
+
+def _same_face_region(a, b) -> bool:
+    """Require at least half of the combined box area to overlap (IoU >= 0.5)."""
+    if not all(map(math.isfinite, (*a, *b))):
+        return False
+    x1, y1, x2, y2 = a
+    left, top, right, bottom = b
+    overlap = max(0, min(x2, right) - max(x1, left)) * max(0, min(y2, bottom) - max(y1, top))
+    if overlap <= 0:
+        return False
+    union = (x2 - x1) * (y2 - y1) + (right - left) * (bottom - top) - overlap
+    return overlap >= 0.5 * union
 
 
 @dataclass
@@ -47,7 +61,6 @@ class AuthSession:
         self._antispoof_on = self.settings.get("antispoof_enabled", True)
         self._antispoof_thr = self.settings.get("antispoof_threshold", 0.55)
         self._antispoof_max = self.settings.get("antispoof_max_frames", 10)
-        self._spoof_cleared = False  # 反欺骗门已放行(判真 / fail-open),后续帧直接进识别
         self._spoof_tries = 0        # 反欺骗已采样帧数(达 _antispoof_max 仍无脸则 fail-open)
         # 活体可关:关掉则不建 tracker,直接进识别阶段
         if self.settings.get("liveness_enabled", True):
@@ -105,11 +118,12 @@ class AuthSession:
                 return
         # 反欺骗门先行:翻拍/假体在比对前就拒掉。模型在则需逐帧采样到判定才放行
         # (避免单帧没检到脸就 fail-open);判假直接 _finish,本帧不进识别。
-        if self._antispoof_on and not self._spoof_cleared:
+        checked_box = None
+        if self._antispoof_on:
             _t = time.perf_counter()
-            gate = self._antispoof_gate(frame_bgr)
+            ready, checked_box = self._antispoof_gate(frame_bgr)
             self.t_antispoof += time.perf_counter() - _t
-            if not gate:
+            if not ready:
                 return
         if faces is None:
             _t = time.perf_counter()
@@ -120,6 +134,14 @@ class AuthSession:
             self._finish(AuthResult(False, t("no_face", self._lang), biometric=True))
             return
         face = max(faces, key=lambda f: f.area)
+        if self._antispoof_on:
+            # Without a passive result, retain the single-face fallback only.
+            candidates = faces if checked_box is None else [
+                f for f in faces if _same_face_region(checked_box, f.bbox)
+            ]
+            if len(candidates) != 1 or candidates[0] is not face:
+                self._finish(AuthResult(False, t("face_region_mismatch", self._lang), biometric=True))
+                return
         people = [p.person_id for p in self._profiles]
         _t = time.perf_counter()
         idx, sim, margin = best_match_with_margin(face.embedding, self._gallery, people, self._target_person_id)
@@ -142,40 +164,25 @@ class AuthSession:
             self._finish(AuthResult(True, t("auth_pass", self._lang), profile.name, sim,
                                     biometric=True, person_id=profile.person_id))
 
-    def _antispoof_gate(self, frame_bgr) -> bool:
-        """逐帧反欺骗门。返回 True=放行(判真 / fail-open),可进入识别;
-        False=尚无定论(继续采下一帧)或已判假体并 _finish(此时 phase 已 done)。
-
-        - 模型不可用 / 推理异常 = 基础设施错误 → 立刻 fail-open(同缺模型,红线:不锁死用户);
-        - score < 阈值(检到脸、判假)→ 立刻拒(确认假体,不给更多机会);
-        - score ≥ 阈值(检到脸、判真)→ 放行;
-        - score = None(这帧 RetinaFace 没检到脸)→ 暂不定论,继续采样,
-          连续 _antispoof_max 帧仍没检到才 fail-open(堵住单帧漏检就跳过反欺骗)。
-        """
+    def _antispoof_gate(self, frame_bgr) -> tuple[bool, tuple[int, int, int, int] | None]:
+        """返回本帧能否进入识别，以及判真的人脸框。降级路径没有框，只允许单脸比对。"""
         from .antispoof import get_antispoof
 
         model = get_antispoof()
         if model is None:
-            self._spoof_cleared = True
-            return True
+            return True, None
         try:
-            real = model.score(frame_bgr)  # 自带 RetinaFace 检测+裁剪
+            result = model.score_with_box(frame_bgr)
         except Exception:  # noqa: BLE001 运行时异常也 fail-open
-            self._spoof_cleared = True
-            return True
+            return True, None
         self._spoof_tries += 1
-        if real is not None:
-            if real < self._antispoof_thr:
-                self._finish(
-                    AuthResult(False, t("spoof_detected", self._lang, p=real), None, biometric=True)
-                )
-                return False
-            self._spoof_cleared = True  # 判真
-            return True
-        if self._spoof_tries >= self._antispoof_max:  # 连续没检到脸达上限 → fail-open
-            self._spoof_cleared = True
-            return True
-        return False  # 这帧没检到脸,继续采样
+        if result is None:
+            return self._spoof_tries >= self._antispoof_max, None
+        real, box = result
+        if not self._antispoof_thr <= real <= 1.0:
+            self._finish(AuthResult(False, t("spoof_detected", self._lang, p=real), biometric=True))
+            return False, None
+        return True, box
 
     def _finish(self, result: AuthResult) -> None:
         self.result = result

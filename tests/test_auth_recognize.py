@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime as dt
 
 import numpy as np
+import pytest
 
 from conftest import FakeDetector, FakeFace, make_store, unit_vec
 
@@ -37,13 +38,14 @@ class _MultiFaceDetector:
 
 
 class _FakeAntispoof:
-    def __init__(self, value):
+    def __init__(self, value, box=(0, 0, 10, 10)):
         self._value = value
+        self._box = box
 
-    def score(self, frame_bgr):
+    def score_with_box(self, frame_bgr):
         if isinstance(self._value, Exception):
             raise self._value
-        return self._value
+        return self._value, self._box
 
 
 class _SeqAntispoof:
@@ -52,8 +54,9 @@ class _SeqAntispoof:
     def __init__(self, values):
         self._values = list(values)
 
-    def score(self, frame_bgr):
-        return self._values.pop(0) if self._values else None
+    def score_with_box(self, frame_bgr):
+        value = self._values.pop(0) if self._values else None
+        return (value, (0, 0, 10, 10)) if value is not None else None
 
 
 def _patch_antispoof(monkeypatch, model):
@@ -237,6 +240,42 @@ def test_antispoof_pass_then_match(tmp_path, monkeypatch):
     s.feed(FRAME)
     assert s.result.success is True
     assert s.result.name == "alice"
+
+
+@pytest.mark.parametrize(("other_box", "checked_box", "allow"), [
+    ((80, 10, 95, 30), (11, 12, 43, 47), True),   # unique match despite detector jitter
+    ((80, 10, 95, 30), (80, 10, 95, 30), False),  # the other face was checked
+    ((12, 12, 42, 47), (11, 12, 43, 47), False),  # two plausible matches
+    (None, (80, 10, 95, 30), False),               # detectors disagree even with one candidate
+    ((80, 10, 95, 30), None, False),               # no passive result with multiple faces
+])
+def test_passive_check_belongs_to_recognized_face(tmp_path, monkeypatch, other_box, checked_box, allow):
+    faces = [FakeFace(embedding=unit_vec(1, 0), bbox=(10, 10, 45, 50))]
+    if other_box is not None:
+        faces.append(FakeFace(embedding=unit_vec(0, 1), bbox=other_box))
+    _patch_antispoof(monkeypatch, _FakeAntispoof(0.9, checked_box) if checked_box else None)
+    if not allow:
+        monkeypatch.setattr("face_hello.auth.best_match_with_margin",
+                            lambda *_: pytest.fail("ambiguous face reached identity matching"))
+    s = _session(tmp_path, _MultiFaceDetector(faces), [("alice", unit_vec(1, 0))])
+    s.feed(FRAME)
+    assert s.done and s.result.success is allow
+    if not allow:
+        assert s.result.reason == t("face_region_mismatch", "zh")
+
+
+def test_passive_model_returns_original_detection_box(monkeypatch):
+    from types import SimpleNamespace
+
+    from face_hello.antispoof import AntiSpoofModel
+
+    model = AntiSpoofModel.__new__(AntiSpoofModel)
+    model._input = "input"
+    model._sess = SimpleNamespace(run=lambda *_: [np.array([[0.0, 8.0, 0.0]])])
+    monkeypatch.setattr(model, "_bbox", lambda _: [20, 30, 40, 50])
+    probability, box = model.score_with_box(FRAME)
+    assert probability == model.score(FRAME) and probability > 0.99
+    assert box == (20, 30, 60, 80)
 
 
 def test_antispoof_single_miss_not_fail_open(tmp_path, monkeypatch):

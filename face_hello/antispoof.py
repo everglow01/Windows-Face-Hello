@@ -112,6 +112,7 @@ class AntiSpoofModel:
         )
         self._input = self._sess.get_inputs()[0].name
         self._det = _read_caffe(config.ANTISPOOF_DET_PROTO, config.ANTISPOOF_DET_MODEL)
+        self._det_lock = threading.Lock()
 
     def _bbox(self, frame_bgr):
         """RetinaFace 取最高分人脸框 [x, y, w, h];置信度过低返回 None。"""
@@ -122,8 +123,11 @@ class AntiSpoofModel:
             img = cv2.resize(img, (int(192 * self._math.sqrt(ar)),
                                    int(192 / self._math.sqrt(ar))))
         blob = cv2.dnn.blobFromImage(img, 1, mean=(104, 117, 123))
-        self._det.setInput(blob, "data")
-        out = self._det.forward("detection_out").squeeze()
+        with self._det_lock:
+            self._det.setInput(blob, "data")
+            out = self._det.forward("detection_out").reshape(-1, 7)
+        if not len(out):
+            return None
         i = int(np.argmax(out[:, 2]))
         if float(out[i, 2]) < _DET_CONF:
             return None
@@ -132,6 +136,11 @@ class AntiSpoofModel:
         return [int(left), int(top), int(right - left + 1), int(bottom - top + 1)]
 
     def score(self, frame_bgr) -> float | None:
+        result = self.score_with_box(frame_bgr)
+        return result[0] if result is not None else None
+
+    def score_with_box(self, frame_bgr) -> tuple[float, tuple[int, int, int, int]] | None:
+        """Return the probability and its original detection box, before crop expansion."""
         bbox = self._bbox(frame_bgr)
         if bbox is None:
             return None
@@ -144,7 +153,8 @@ class AntiSpoofModel:
         logits = np.asarray(out, dtype=np.float64).reshape(-1)
         e = np.exp(logits - logits.max())
         prob = e / e.sum()
-        return float(prob[1])  # index 1 = real
+        x, y, width, height = bbox
+        return float(prob[1]), (x, y, x + width, y + height)  # index 1 = real
 
     def load(self) -> None:
         """640×480 零图预热,首帧不卡(检测不到脸也无妨)。"""
