@@ -411,8 +411,12 @@ def test_configure_temporarily_starts_service_for_acceptance(tmp_path, monkeypat
     assert stopped == [root]
 
 
-def test_acceptance_failure_uses_existing_cleanup(tmp_path, monkeypatch):
+@pytest.mark.parametrize("same_version", [False, True])
+def test_acceptance_failure_uses_existing_cleanup(tmp_path, monkeypatch, same_version):
     root, old_cp, new_cp = _configure_fixture(tmp_path, monkeypatch, old_cp=True)
+    if same_version:
+        old_cp = new_cp
+        monkeypatch.setattr(install_maintenance, "_registered_cp", lambda: old_cp)
     baseline = tmp_path / "doctor-baseline.json"
     cp_calls = []
     stopped = []

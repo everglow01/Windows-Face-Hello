@@ -28,6 +28,14 @@ def compiler():
     return compiler
 
 
+def test_production_installer_compiles(tmp_path, compiler):
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    (payload / "sample.txt").write_text("sample")
+    subprocess.run([compiler, "/Q", f"/DBuildDir={payload}", f"/O{tmp_path}", str(INSTALLER)],
+                   check=True, timeout=90)
+
+
 def test_uninstall_preserves_untracked_files_after_upgrade(tmp_path, compiler):
     source = INSTALLER.read_text(encoding="utf-8")
     rules = source.split("\n[UninstallDelete]\n", 1)[1].split("\n[Code]\n", 1)[0]
@@ -120,7 +128,9 @@ begin Result := 'install'; end;
 function StopServiceAndWait(): Boolean;
 begin Result := True; end;
 function RestoreExistingInstall(): Boolean;
-begin Result := Scenario = 'rollback-ok'; end;
+begin Result := (Scenario = 'rollback-ok') or (Scenario = 'rollback-cp-failed'); end;
+function RestorePreviousCP(): Boolean;
+begin Result := Scenario <> 'rollback-cp-failed'; end;
 function WaitForServiceRunning(): Boolean;
 begin Result := True; end;
 function FakeExec(Filename, Params, WorkingDir: String; ShowCmd: Integer;
@@ -151,6 +161,7 @@ end;
     ("marker-failed", 1001, False),
     ("rollback-ok", 1001, False),
     ("rollback-failed", 1001, True),
+    ("rollback-cp-failed", 1001, True),
 ])
 def test_postinstall_outcome(installer_probe, tmp_path, scenario, exit_code, keep_backup):
     target = tmp_path / "app"

@@ -522,7 +522,7 @@ def configure(
         try:
             if new_cp_registered:
                 _unregister(new_cp)
-            if old_cp is not None and old_cp != new_cp and old_cp.exists():
+            if old_cp is not None and old_cp.exists():
                 _register(old_cp)
         except Exception:  # noqa: BLE001 继续完成其余回滚
             pass

@@ -158,6 +158,7 @@ var
   BackupDir: String;
   BaselinePath: String;
   PostInstallSucceeded: Boolean;
+  PreviousCP: String;
 
 function BackupExistingInstall(): Boolean;
 var
@@ -309,6 +310,43 @@ begin
   DeleteFile(BaselinePath);
 end;
 
+const
+  CPClass = 'SOFTWARE\Classes\CLSID\{E071A7CE-5D7F-4063-9A10-AE39AEC64EE8}\InprocServer32';
+  CPTile = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{E071A7CE-5D7F-4063-9A10-AE39AEC64EE8}';
+
+function CapturePreviousCP(): Boolean;
+var
+  Name: String;
+begin
+  PreviousCP := '';
+  if not RegKeyExists(HKLM64, CPClass) then begin
+    Result := not RegKeyExists(HKLM64, CPTile);
+    exit;
+  end;
+  Result := RegQueryStringValue(HKLM64, CPClass, '', PreviousCP);
+  if not Result then exit;
+  Name := Lowercase(ExtractFileName(PreviousCP));
+  Result := RegKeyExists(HKLM64, CPTile) and FileExists(PreviousCP) and
+    (CompareText(ExtractFileDir(PreviousCP), ExpandConstant('{app}')) = 0) and
+    ((Name = 'facehellocp.dll') or ((Pos('facehellocp-', Name) = 1) and (ExtractFileExt(Name) = '.dll')));
+end;
+
+function RestorePreviousCP(): Boolean;
+var
+  Current: String;
+  ResultCode: Integer;
+begin
+  if PreviousCP = '' then begin
+    Result := not RegKeyExists(HKLM64, CPClass) and not RegKeyExists(HKLM64, CPTile);
+    exit;
+  end;
+  Result := FileExists(PreviousCP) and
+    Exec(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + PreviousCP + '"', '', SW_HIDE,
+         ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) and
+    RegQueryStringValue(HKLM64, CPClass, '', Current) and (CompareText(Current, PreviousCP) = 0) and
+    RegKeyExists(HKLM64, CPTile);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -319,7 +357,9 @@ begin
   end;
   ServiceExisted := ServiceExists();
   ServiceWasRunning := ServiceExisted and ServiceRunning();
-  if ServiceExisted and not StopServiceAndWait() then
+  if ServiceExisted and not CapturePreviousCP() then
+    Result := '无法确认原刷脸磁贴及其安装目录，安装尚未修改文件。'
+  else if ServiceExisted and not StopServiceAndWait() then
     Result := '无法停止 FaceHello 服务。安装尚未修改文件，请稍后重试。'
   else if ServiceExisted and not BackupExistingInstall() then begin
     if ServiceWasRunning then
@@ -401,12 +441,12 @@ begin
       if StopServiceAndWait() then begin
         Restored := RestoreExistingInstall();
         if Restored then begin
+          RecoveryReady := RestorePreviousCP();
           if ServiceWasRunning then begin
-            RecoveryReady := Exec(ExpandConstant('{sys}\sc.exe'), 'start FaceHello', '', SW_HIDE,
-              ewWaitUntilTerminated, ResultCode) and WaitForServiceRunning();
-          end
-          else
-            RecoveryReady := True;
+            if not (Exec(ExpandConstant('{sys}\sc.exe'), 'start FaceHello', '', SW_HIDE,
+              ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) and WaitForServiceRunning()) then
+              RecoveryReady := False;
+          end;
         end;
       end;
     end;
