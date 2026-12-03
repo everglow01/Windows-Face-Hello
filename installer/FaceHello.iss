@@ -162,16 +162,25 @@ var
 
 function BackupExistingInstall(): Boolean;
 var
-  ResultCode: Integer;
+  ResultCode, Attempt: Integer;
+  Root, Candidate: String;
 begin
-  Result := True;
+  Result := False;
+  BackupDir := '';
   if not DirExists(ExpandConstant('{app}')) then
     exit;
-  BackupDir := ExpandConstant('{commonappdata}\FaceHello\update-backup');
-  DelTree(BackupDir, True, True, True);
-  ForceDirectories(BackupDir);
-  Result := Exec(ExpandConstant('{cmd}'), '/c robocopy "' + ExpandConstant('{app}') +
-    '" "' + BackupDir + '" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP', '', SW_HIDE,
+  Root := ExpandConstant('{commonappdata}\FaceHello\upgrade-backups');
+  if not ForceDirectories(Root) then exit;
+  Attempt := 0;
+  repeat
+    Attempt := Attempt + 1;
+    Candidate := Root + '\attempt-' + IntToStr(Attempt);
+  until not (DirExists(Candidate) or FileExists(Candidate) or FileExists(Candidate + '-baseline.json'));
+  if not CreateDir(Candidate) then exit;
+  BackupDir := Candidate;
+  Log('FaceHello upgrade backup: ' + BackupDir);
+  Result := Exec(ExpandConstant('{sys}\robocopy.exe'), '"' + ExpandConstant('{app}') +
+    '" "' + BackupDir + '" /E /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode) and (ResultCode <= 7);
 end;
 
@@ -182,8 +191,8 @@ begin
   Result := False;
   if (BackupDir = '') or (not DirExists(BackupDir)) then
     exit;
-  Result := Exec(ExpandConstant('{cmd}'), '/c robocopy "' + BackupDir + '" "' +
-    ExpandConstant('{app}') + '" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP', '', SW_HIDE,
+  Result := Exec(ExpandConstant('{sys}\robocopy.exe'), '"' + BackupDir + '" "' +
+    ExpandConstant('{app}') + '" /MIR /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode) and (ResultCode <= 7);
 end;
 
@@ -306,8 +315,10 @@ end;
 
 procedure PrepareAcceptanceBaseline();
 begin
-  BaselinePath := ExpandConstant('{commonappdata}\FaceHello\doctor-baseline.json');
-  DeleteFile(BaselinePath);
+  if BackupDir <> '' then
+    BaselinePath := BackupDir + '-baseline.json'
+  else
+    BaselinePath := ExpandConstant('{commonappdata}\FaceHello\doctor-baseline.json');
 end;
 
 const

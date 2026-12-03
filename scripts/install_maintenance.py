@@ -27,7 +27,7 @@ _CLSID = "{E071A7CE-5D7F-4063-9A10-AE39AEC64EE8}"
 _CP_KEY = rf"CLSID\{_CLSID}\InprocServer32"
 _CERT_NAME = "FaceHello-Signer.cer"
 _COMMAND_TIMEOUT = 60
-_BACKUP_DIR_NAME = "update-backup"
+_BACKUP_DIRS = {"update-backup", "upgrade-backups"}
 
 
 def _certificate_sha256(path: Path) -> str:
@@ -165,7 +165,7 @@ def _runtime_acl_targets(root: Path):
                 f"cannot enumerate runtime data ACL target {directory}: {exc}"
             ) from exc
         for child in children:
-            if directory == root and child.name.casefold() == _BACKUP_DIR_NAME:
+            if directory == root and child.name.casefold() in _BACKUP_DIRS:
                 continue
             if _is_reparse_point(child):
                 raise RuntimeError(

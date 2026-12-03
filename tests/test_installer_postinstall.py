@@ -77,6 +77,8 @@ def installer_probe(tmp_path_factory, compiler):
     source = INSTALLER.read_text(encoding="utf-8")
     declarations = source[source.index("var\n  ServiceExisted:"):
                           source.index("function BackupExistingInstall()")]
+    backup = source[source.index("function BackupExistingInstall()"):source.index("function RestoreExistingInstall()")]
+    backup = backup.replace("{commonappdata}", "{app}\\..\\runtime")
     code = source[source.index("function RunPostInstall():"):]
     # Preserve the real state/rollback/exit/UI logic, replacing OS process calls only.
     code = re.sub(r"\bExec\(", "FakeExec(", code)
@@ -101,12 +103,18 @@ OutputBaseFilename=probe
 [Run]
 Filename: "{cmd}"; Parameters: "/c echo launched>""{app}\launched.txt"""; Flags: postinstall runhidden'''
         + (check.group() if check else "") + "\n" + languages + "\n[Code]\n"
-        + declarations + r'''
+        + declarations + backup + r'''
 var Scenario: String;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Scenario := ExpandConstant('{param:case|success}');
   ForceDirectories(ExpandConstant('{app}'));
+  if Scenario = 'backup-retry' then begin
+    SaveStringToFile(ExpandConstant('{app}\sample'), 'old', False);
+    if not BackupExistingInstall() then RaiseException('first backup failed');
+    SaveStringToFile(ExpandConstant('{app}\sample'), 'new', False);
+    if not BackupExistingInstall() then RaiseException('second backup failed');
+  end;
   ServiceExisted := (Scenario = 'success') or (Pos('rollback-', Scenario) = 1);
   if ServiceExisted then begin
     BackupDir := ExpandConstant('{app}\backup');
@@ -138,7 +146,7 @@ function FakeExec(Filename, Params, WorkingDir: String; ShowCmd: Integer;
 begin
   if Scenario = 'exception' then RaiseException('injected process exception');
   ResultCode := 1;
-  if Scenario = 'success' then ResultCode := 0;
+  if (Scenario = 'success') or (Scenario = 'backup-retry') then ResultCode := 0;
   Result := Scenario <> 'exec-failed';
 end;
 procedure DeinitializeSetup();
@@ -155,6 +163,7 @@ end;
 
 @pytest.mark.parametrize("scenario,exit_code,keep_backup", [
     ("success", 0, False),
+    ("backup-retry", 0, False),
     ("configure-failed", 1001, False),
     ("exec-failed", 1001, False),
     ("exception", 1001, False),
@@ -173,5 +182,9 @@ def test_postinstall_outcome(installer_probe, tmp_path, scenario, exit_code, kee
     assert result.returncode == exit_code, log.read_text(encoding="utf-8-sig", errors="replace")
     assert (target / "backup/sentinel").exists() == keep_backup
     assert (target / "launched.txt").exists() == (exit_code == 0)
+    if scenario == "backup-retry":
+        backups = tmp_path / "runtime" / "FaceHello" / "upgrade-backups"
+        assert (backups / "attempt-1" / "sample").read_text() == "old"
+        assert not (backups / "attempt-2").exists()
     if exit_code:
         assert (target / "finished.txt").read_text() == "Installation incomplete"
