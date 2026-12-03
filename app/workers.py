@@ -173,7 +173,7 @@ class EnrollWorker(QThread):
 
     def run(self) -> None:
         try:
-            enr = Enroller(self.detector, self.samples)
+            enr = Enroller(self.samples)
             mode = "angle" if self.append else "base"  # 补录要侧脸 / 首条要正脸
             deadline = time.monotonic() + self._TIMEOUT_S
             next_cap = time.monotonic()

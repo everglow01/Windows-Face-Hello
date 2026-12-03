@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .detector import DetectedFace, FaceDetector
+from .detector import DetectedFace
 
 _MIN_DET_SCORE = 0.6
 _MIN_FACE_FRAC = 0.04   # 人脸面积至少占画面比例,过滤太远/太小
@@ -40,8 +40,7 @@ def _yaw_ratio(face: DetectedFace) -> float:
 class Enroller:
     """逐帧喂入,累积合格帧的特征;够数后给出平均归一化特征。"""
 
-    def __init__(self, detector: FaceDetector, target_samples: int):
-        self.detector = detector
+    def __init__(self, target_samples: int):
         self.target = target_samples
         self._embeddings: list[np.ndarray] = []
 
@@ -85,16 +84,6 @@ class Enroller:
     def add(self, face: DetectedFace) -> None:
         """采纳一帧合格人脸的特征。"""
         self._embeddings.append(face.embedding)
-
-    def feed(self, frame_bgr, mode: str = "base") -> tuple[bool, DetectedFace | None]:
-        """返回 (本帧是否被采纳, 检到的最大人脸或 None)。"""
-        face = self.detector.largest_face(frame_bgr)
-        if face is None:
-            return False, None
-        ok, _ = self.evaluate(face, frame_bgr, mode)
-        if ok:
-            self.add(face)
-        return ok, face
 
     @property
     def collected(self) -> int:

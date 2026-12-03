@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from conftest import FakeDetector, FakeFace, unit_vec
+from conftest import FakeFace, unit_vec
 
 from face_hello.enroll import Enroller
 
@@ -37,7 +37,7 @@ def _face(frac: float = 0.10, cx: float = 0.5, cy: float = 0.5,
 
 
 def _enr() -> Enroller:
-    return Enroller(FakeDetector(), target_samples=5)  # evaluate 不依赖 detector/target
+    return Enroller(target_samples=5)
 
 
 def test_ok_base_frontal():

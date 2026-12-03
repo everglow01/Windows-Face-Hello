@@ -720,8 +720,11 @@ class EnrollTab(QWidget):
         default_label = tr("label_side") if self._append else tr("label_front")
         label = TemplateLabelDialog.prompt(self, default_label)
         self._set_capturing(False)
+        if label is None:
+            self.status.setText(tr("cancelled"))
+            return
         if not _save_profile_edit(self, self.store, self.store.add_profile, name, embedding,
-                                  replace=not self._append, label=label or ""):
+                                  replace=not self._append, label=label):
             return
         self.refresh()  # 录入完即时刷新本页用户表
         if self._append:
