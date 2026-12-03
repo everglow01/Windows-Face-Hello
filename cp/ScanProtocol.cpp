@@ -20,10 +20,10 @@ JsonObject Request(PCWSTR cmd, const std::wstring& sid, const std::wstring& id =
     return request;
 }
 
-bool Exchange(const std::wstring& request, JsonObject& response, std::wstring& reason)
+bool Exchange(const std::wstring& request, JsonObject& response, std::wstring& reason, ULONGLONG deadline)
 {
     std::wstring raw;
-    if (!PipeClient::Call(request, raw))
+    if (!PipeClient::Call(request, raw, deadline))
     {
         reason = raw;
         return false;
@@ -38,17 +38,17 @@ bool Exchange(const std::wstring& request, JsonObject& response, std::wstring& r
 }
 }
 
-bool PipeClient::AuthStart(const std::wstring& sid, std::wstring& scanId, std::wstring& reason)
+bool PipeClient::AuthStart(const std::wstring& sid, std::wstring& scanId, std::wstring& reason, ULONGLONG deadline)
 {
     try
     {
         JsonObject reply{nullptr};
-        if (!Exchange(LR"({"cmd":"ping","include_users":false})", reply, reason)) return false;
+        if (!Exchange(LR"({"cmd":"ping","include_users":false})", reply, reason, deadline)) return false;
         bool supported = false;
         for (const auto& capability : reply.GetNamedArray(L"capabilities"))
             if (capability.GetString() == L"account_scans") supported = true;
         if (!supported) { reason = L"Update the FaceHello service"; return false; }
-        if (!Exchange(Request(L"auth_start", sid).Stringify().c_str(), reply, reason)) return false;
+        if (!Exchange(Request(L"auth_start", sid).Stringify().c_str(), reply, reason, deadline)) return false;
         std::wstring id(reply.GetNamedString(L"scan_id"));
         if (reply.GetNamedString(L"target_sid") != sid || !ValidId(id) || reply.GetNamedBoolean(L"done"))
         {
@@ -61,12 +61,12 @@ bool PipeClient::AuthStart(const std::wstring& sid, std::wstring& scanId, std::w
     catch (const winrt::hresult_error&) { reason = L"Incompatible FaceHello service"; return false; }
 }
 
-bool PipeClient::AuthPoll(const std::wstring& sid, const std::wstring& id, ScanResult& result)
+bool PipeClient::AuthPoll(const std::wstring& sid, const std::wstring& id, ScanResult& result, ULONGLONG deadline)
 {
     try
     {
         JsonObject reply{nullptr};
-        if (!Exchange(Request(L"auth_poll", sid, id).Stringify().c_str(), reply, result.reason)) return false;
+        if (!Exchange(Request(L"auth_poll", sid, id).Stringify().c_str(), reply, result.reason, deadline)) return false;
         if (reply.GetNamedString(L"target_sid") != sid || reply.GetNamedString(L"scan_id") != id)
             return false;
         result.done = reply.GetNamedBoolean(L"done");
@@ -96,7 +96,7 @@ void PipeClient::AuthCancel(const std::wstring& sid, const std::wstring& id)
     try
     {
         std::wstring ignored;
-        Call(Request(L"auth_cancel", sid, id).Stringify().c_str(), ignored);
+        Call(Request(L"auth_cancel", sid, id).Stringify().c_str(), ignored, GetTickCount64() + kRequestTimeoutMs);
     }
     catch (const winrt::hresult_error&) {}
 }

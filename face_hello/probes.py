@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -136,22 +137,54 @@ def capture_camera_frame(index: int | str, timeout_s: float = 8.0):
         cam.release()
 
 
-def call_pipe(request: dict) -> dict:
+PIPE_TIMEOUT_S = 3.0
+
+
+def call_pipe(request: dict, *, timeout_s: float | None = None) -> dict:
+    import pywintypes
+    import win32event
     import win32file
     import win32pipe
+    import winerror
+
+    if timeout_s is None:
+        # Only the development-only synchronous command waits for camera/user input.
+        timeout_s = 120.0 if request.get("cmd") == "authenticate" else PIPE_TIMEOUT_S
+    deadline = time.monotonic() + timeout_s
 
     try:
         handle = win32file.CreateFile(
             config.PIPE_NAME,
             win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-            0, None, win32file.OPEN_EXISTING, 0, None,
+            0, None, win32file.OPEN_EXISTING, win32file.FILE_FLAG_OVERLAPPED, None,
         )
     except Exception as exc:
         raise PipeConnectError(exc) from exc
     try:
         win32pipe.SetNamedPipeHandleState(handle, win32pipe.PIPE_READMODE_MESSAGE, None, None)
-        win32file.WriteFile(handle, json.dumps(request).encode("utf-8"))
-        return json.loads(win32file.ReadFile(handle, 65536)[1].decode("utf-8"))
+        operation = pywintypes.OVERLAPPED()
+        operation.hEvent = win32event.CreateEvent(None, True, False, None)
+        payload = json.dumps(request).encode("utf-8")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("FaceHello pipe request timed out")
+        status, buffer = win32pipe.TransactNamedPipe(handle, payload, 65536, operation)
+        if status == winerror.ERROR_IO_PENDING:
+            try:
+                remaining_ms = max(0, math.ceil((deadline - time.monotonic()) * 1000))
+                if win32event.WaitForSingleObject(operation.hEvent, remaining_ms) != win32event.WAIT_OBJECT_0:
+                    raise TimeoutError("FaceHello pipe request timed out")
+            except BaseException:
+                # This thread owns the only operation on this handle. Retire it before
+                # releasing its buffer, even if a response raced the cancellation.
+                win32file.CancelIo(handle)
+                win32event.WaitForSingleObject(operation.hEvent, win32event.INFINITE)
+                raise
+        elif status:
+            raise OSError(f"FaceHello pipe transaction failed: {status}")
+        size = win32file.GetOverlappedResult(handle, operation, False)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("FaceHello pipe request timed out")
+        return json.loads(bytes(buffer[:size]).decode("utf-8"))
     finally:
         win32file.CloseHandle(handle)
 

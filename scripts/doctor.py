@@ -105,7 +105,7 @@ def check_pipe() -> bool:
     from face_hello.version import display_version
 
     try:
-        resp = probes.call_pipe({"cmd": "ping"})
+        resp = probes.call_pipe({"cmd": "ping", "include_users": False})
     except probes.PipeConnectError as e:
         if e.winerror == 5:
             _print(WARN, "管道存在但拒绝访问:请用管理员终端运行（ACL 仅放行 SYSTEM+Administrators）")

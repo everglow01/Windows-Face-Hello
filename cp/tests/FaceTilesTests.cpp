@@ -8,8 +8,10 @@
 #include <functional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include "CFaceProvider.h"
 #include "PipeClient.h"
+#include "PipeTransaction.h"
 #include "CredVault.h"
 #include "LocalAccount.h"
 #include <initguid.h>
@@ -43,8 +45,9 @@ bool CredVault::RetrievePassword(const std::wstring& user, const std::wstring& s
     return true;
 }
 
-bool PipeClient::Call(const std::wstring& raw, std::wstring& reply)
+bool PipeClient::Call(const std::wstring& raw, std::wstring& reply, ULONGLONG deadline)
 {
+    require(RemainingMs(deadline) <= kRequestTimeoutMs, "Request exceeded its pipe budget");
     auto request = JsonObject::Parse(raw);
     auto cmd = request.GetNamedString(L"cmd");
     if (cmd == L"ping")
@@ -113,9 +116,9 @@ struct Events : winrt::implements<Events, ICredentialProviderEvents>
     }
 };
 
-template<class F> void until(F condition)
+template<class F> void until(F condition, DWORD timeoutMs = 5000)
 {
-    const auto deadline = GetTickCount64() + 5000;
+    const auto deadline = GetTickCount64() + timeoutMs;
     while (!condition())
     {
         MSG msg;
@@ -138,7 +141,35 @@ bool submit(ICredentialProviderCredential* tile)
     return state == CPGSR_RETURN_CREDENTIAL_FINISHED;
 }
 
-void run()
+void testPipeTransaction(bool respond)
+{
+    const auto name = L"\\\\.\\pipe\\FaceHelloTest-" + std::to_wstring(GetCurrentProcessId());
+    winrt::handle server{CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 4096, 4096, 0, nullptr)};
+    require(server.get() != INVALID_HANDLE_VALUE, "Could not create isolated test pipe");
+    winrt::handle client{CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr)};
+    require(client.get() != INVALID_HANDLE_VALUE, "Could not open isolated test pipe");
+    winrt::handle release{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    std::thread peer([&] {
+        DWORD count;
+        char request[16];
+        if (ReadFile(server.get(), request, sizeof(request), &count, nullptr)
+            && (respond || WaitForSingleObject(release.get(), 2000) == WAIT_TIMEOUT))
+            WriteFile(server.get(), "pong", 4, &count, nullptr);
+    });
+    std::string reply;
+    const auto start = GetTickCount64();
+    const bool ok = PipeClient::Transact(client.get(), "ping", reply, start + (respond ? 3000 : 150));
+    const auto elapsed = GetTickCount64() - start;
+    SetEvent(release.get());
+    client.close();
+    peer.join();
+    if (respond) require(ok && reply == "pong", "Lost a valid pipe response");
+    else require(!ok && elapsed >= 150 && elapsed < 2000, "Pipe request did not honor its deadline");
+}
+
+void run(bool testScanTimeout)
 {
     com_ptr<ICredentialProvider> provider;
     check_hresult(CFaceProvider_CreateInstance(IID_PPV_ARGS(provider.put())));
@@ -162,6 +193,20 @@ void run()
     CoTaskMemFree(sid);
 
     hold = true;
+    if (testScanTimeout)
+    {
+        check_hresult(a->SetSelected(&automatic));
+        credentialUser.clear();
+        require(!submit(a.get()), "Expected a fresh scan");
+        until([] { return cancels > 0; }, 125000);
+        enumerate();
+        require(polls > 1 && !automatic && credentialUser.empty(), "Pending scan reached sign-in");
+        check_hresult(a->SetDeselected());
+        starts = 0;
+        cancels = 0;
+        polls = 0;
+        std::cout << "PASS: pending scan timed out and canceled without sign-in\n";
+    }
     check_hresult(a->SetSelected(&automatic));
     require(!submit(a.get()), "First press should start a scan");
     until([] { return polls > 0; });
@@ -237,11 +282,12 @@ void run()
 
     wrongEcho = true;
     PipeClient::ScanResult result;
-    require(!PipeClient::AuthPoll(work, id, result), "Accepted an old scan ID");
+    require(!PipeClient::AuthPoll(work, id, result, GetTickCount64() + 3000), "Accepted an old scan ID");
     oldService = true;
     std::wstring unused, reason;
     int attempts = starts;
-    require(!PipeClient::AuthStart(work, unused, reason) && starts == attempts, "Downgraded to a global scan");
+    require(!PipeClient::AuthStart(work, unused, reason, GetTickCount64() + 3000) && starts == attempts,
+            "Downgraded to a global scan");
     check_hresult(arrays->SetUserArray(nullptr));
     enumerate();
     require(count == 0 && !automatic && !submit(b.get()), "Retired tile remained usable");
@@ -316,7 +362,9 @@ int main(int argc, char** argv)
     try
     {
         winrt::init_apartment(winrt::apartment_type::single_threaded);
-        run();
+        testPipeTransaction(true);
+        testPipeTransaction(false);
+        run(argc == 2 && std::string_view(argv[1]) == "--scan-timeout");
         until([] { return dllRefs == 0; });
         if (argc == 2 && std::string_view(argv[1]) == "--local-signin")
         {

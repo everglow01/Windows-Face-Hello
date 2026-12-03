@@ -1,12 +1,13 @@
 #include "PipeClient.h"
+#include "PipeTransaction.h"
 
+#include <algorithm>
 #include <vector>
 
 namespace
 {
 // 须与 face_hello/config.py 的 PIPE_NAME 一致(跨语言契约)。
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\FaceHello";
-constexpr DWORD kBufSize = 65536;
 
 bool IsPipeServerLocalSystem(HANDLE hPipe)
 {
@@ -65,29 +66,31 @@ std::wstring Utf8ToWide(const char* p, int len)
 }
 } // namespace
 
-bool PipeClient::Call(const std::wstring& jsonRequest, std::wstring& outResponse)
+bool PipeClient::Call(const std::wstring& jsonRequest, std::wstring& outResponse, ULONGLONG deadline)
 {
     // 连接管道,带重试。服务是单实例串行管道,每应答完一个请求就重建实例,
     // 期间有瞬时空窗(CreateFile 报 FILE_NOT_FOUND);异步轮询紧挨着发,极易撞上。
     // 故对 BUSY(实例都占用)和 FILE_NOT_FOUND(实例正在重建)都短暂重试,
     // 总计约 3 秒,既跨过空窗,也容忍服务刚启动还在建首个实例。
     HANDLE hPipe = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 30; ++attempt)
+    while (RemainingMs(deadline))
     {
         hPipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                            OPEN_EXISTING, 0, nullptr);
+                            OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (hPipe != INVALID_HANDLE_VALUE)
         {
             break;
         }
         const DWORD err = GetLastError();
+        const DWORD wait = (std::min)(RemainingMs(deadline), 100UL);
+        if (!wait) break;  // WaitNamedPipe(0) uses the server's default timeout.
         if (err == ERROR_PIPE_BUSY)
         {
-            WaitNamedPipeW(kPipeName, 100);
+            WaitNamedPipeW(kPipeName, wait);
         }
         else if (err == ERROR_FILE_NOT_FOUND)
         {
-            Sleep(100);  // 服务正在重建实例的空窗,稍等重试
+            Sleep(wait);
         }
         else
         {
@@ -99,39 +102,16 @@ bool PipeClient::Call(const std::wstring& jsonRequest, std::wstring& outResponse
         outResponse = L"auth service not running";
         return false;
     }
-    if (!IsPipeServerLocalSystem(hPipe))
+    winrt::handle pipe{hPipe};
+    if (!IsPipeServerLocalSystem(pipe.get()))
     {
-        CloseHandle(hPipe);
         outResponse = L"auth service identity verification failed";
         return false;
     }
 
-    // 切到消息读模式,与服务端 PIPE_TYPE_MESSAGE 一致(一次请求一条消息)。
-    DWORD mode = PIPE_READMODE_MESSAGE;
-    SetNamedPipeHandleState(hPipe, &mode, nullptr, nullptr);
-
-    bool ok = false;
-    const std::string req = WideToUtf8(jsonRequest);
-    DWORD written = 0;
-    if (WriteFile(hPipe, req.data(), static_cast<DWORD>(req.size()), &written, nullptr))
-    {
-        std::string buf(kBufSize, '\0');
-        DWORD read = 0;
-        if (ReadFile(hPipe, buf.data(), kBufSize, &read, nullptr) && read > 0)
-        {
-            outResponse = Utf8ToWide(buf.data(), static_cast<int>(read));
-            ok = true;
-        }
-        else
-        {
-            outResponse = L"no response from service";
-        }
-    }
-    else
-    {
-        outResponse = L"failed to send request";
-    }
-
-    CloseHandle(hPipe);
+    std::string response;
+    const bool ok = Transact(pipe.get(), WideToUtf8(jsonRequest), response, deadline);
+    outResponse = ok ? Utf8ToWide(response.data(), static_cast<int>(response.size()))
+                     : L"No response from the FaceHello service";
     return ok;
 }

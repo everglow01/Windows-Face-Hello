@@ -207,11 +207,24 @@ def test_stop_service_accepts_already_stopped_service(tmp_path, monkeypatch):
     install_maintenance._stop_service(tmp_path)
 
 
+def test_stop_command_uses_remaining_time(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    clock = iter([10, 10.25, 11])
+    monkeypatch.setattr(install_maintenance, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(install_maintenance, "_service_status", lambda: {"CurrentState": win32service.SERVICE_RUNNING})
+    calls = []
+    monkeypatch.setattr(install_maintenance, "_run", lambda *args, timeout: calls.append(timeout))
+    with pytest.raises(RuntimeError, match="did not stop"):
+        install_maintenance._stop_service(tmp_path, timeout=1)
+    assert calls == [0.75]
+
+
 def test_wait_ready_accepts_expected_pipe_response(monkeypatch):
     monkeypatch.setattr(
         install_maintenance.probes,
         "call_pipe",
-        lambda request: {
+        lambda request, *, timeout_s: {
             "ok": True,
             "ready": True,
             "version": "1.1.0",
@@ -227,11 +240,34 @@ def test_wait_ready_accepts_expected_pipe_response(monkeypatch):
     install_maintenance._wait_ready("1.1.0", timeout=0.1)
 
 
+def test_wait_ready_shares_budget_with_pipe_and_retry_delay(monkeypatch):
+    from types import SimpleNamespace
+
+    now = 0.0
+    budgets = []
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def ping(request, *, timeout_s):
+        assert request["include_users"] is False
+        budgets.append(timeout_s)
+        sleep(timeout_s)
+        raise TimeoutError
+
+    monkeypatch.setattr(install_maintenance, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(install_maintenance.probes, "call_pipe", ping)
+    monkeypatch.setattr(install_maintenance, "_service_status", lambda: {"CurrentState": win32service.SERVICE_RUNNING})
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        install_maintenance._wait_ready("1.1.0", timeout=4.5)
+    assert budgets == [3, 0.5] and now == 4.5
+
+
 def test_wait_ready_reports_wrong_service_version_immediately(monkeypatch):
     monkeypatch.setattr(
         install_maintenance.probes,
         "call_pipe",
-        lambda request: {
+        lambda request, *, timeout_s: {
             "ok": True,
             "ready": True,
             "version": "1.0.0",
@@ -252,7 +288,7 @@ def test_wait_ready_fails_immediately_when_service_stops(monkeypatch):
     monkeypatch.setattr(
         install_maintenance.probes,
         "call_pipe",
-        lambda request: (_ for _ in ()).throw(OSError("pipe unavailable")),
+        lambda request, *, timeout_s: (_ for _ in ()).throw(OSError("pipe unavailable")),
     )
     monkeypatch.setattr(
         install_maintenance,

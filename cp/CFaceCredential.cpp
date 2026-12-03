@@ -1,6 +1,8 @@
 #include <new>
 #include <thread>
 #include <mutex>
+#include <algorithm>
+#include <chrono>
 #include <roapi.h>
 #include "LocalAccount.h"
 #include <string>
@@ -19,6 +21,7 @@
 
 // Windows 可能在自动提交后要求确认。短时保留已验证的结果，等待同一磁贴提交。
 constexpr ULONGLONG kAutomaticResultMs = 10000;
+constexpr DWORD kScanTimeoutMs = 120000;
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
@@ -554,27 +557,34 @@ void CFaceCredential::_HotkeyLoop(ULONGLONG epoch)
 void CFaceCredential::_AuthLoop(ULONGLONG epoch)
 {
     // A delayed start from a deselected tile must not replace the newer scan.
-    static std::mutex starts;
+    static std::timed_mutex starts;
+    const auto scanDeadline = GetTickCount64() + kScanTimeoutMs;
+    const auto startDeadline = GetTickCount64() + PipeClient::kRequestTimeoutMs;
     std::wstring id, reason;
     {
-        std::lock_guard<std::mutex> guard(starts);
+        std::unique_lock<std::timed_mutex> guard(starts, std::defer_lock);
+        const bool acquired = guard.try_lock_for(std::chrono::milliseconds(PipeClient::RemainingMs(startDeadline)));
         if (!_Running(epoch)) return;
-        PipeClient::AuthStart(_sid, id, reason);
+        if (acquired) PipeClient::AuthStart(_sid, id, reason, startDeadline);
+        else reason = _L(L"等待认证服务超时", L"Timed out waiting for the service");
     }
     if (id.empty()) { _OnScanFailed(reason, epoch); return; }
-    while (_Running(epoch))
+    reason = _L(L"扫描超时，请重试", L"Scan timed out. Try again.");
+    while (_Running(epoch) && PipeClient::RemainingMs(scanDeadline))
     {
         PipeClient::ScanResult result;
-        if (!PipeClient::AuthPoll(_sid, id, result))
+        const auto pollDeadline = (std::min)(scanDeadline, GetTickCount64() + PipeClient::kRequestTimeoutMs);
+        if (!PipeClient::AuthPoll(_sid, id, result, pollDeadline))
         {
-            PipeClient::AuthCancel(_sid, id);
-            _OnScanFailed(_L(L"认证服务未确认本次扫描", L"Service did not confirm this scan"), epoch);
-            return;
+            if (PipeClient::RemainingMs(scanDeadline))
+                reason = _L(L"认证服务未确认本次扫描", L"Service did not confirm this scan");
+            break;
         }
+        if (!PipeClient::RemainingMs(scanDeadline)) break;
         if (!result.done)
         {
             if (!result.instruction.empty()) _SetStatus(result.instruction.c_str(), epoch);
-            Sleep(400);
+            Sleep((std::min)(400UL, PipeClient::RemainingMs(scanDeadline)));
             continue;
         }
         if (!result.success) { _OnScanFailed(result.reason, epoch); return; }
@@ -587,6 +597,11 @@ void CFaceCredential::_AuthLoop(ULONGLONG epoch)
         }
         EnterCriticalSection(&_cs);
         const bool current = _selected && _CurrentLocked(epoch) && _authState == AuthState::Running;
+        if (current && !PipeClient::RemainingMs(scanDeadline))
+        {
+            LeaveCriticalSection(&_cs);
+            break;
+        }
         if (current)
         {
             _authUser = std::move(result.user);
@@ -598,6 +613,7 @@ void CFaceCredential::_AuthLoop(ULONGLONG epoch)
         if (current) _SetStatus(_L(L"识别通过，正在登录…", L"Recognized, signing in…"), epoch, true);
         return;
     }
+    _OnScanFailed(reason, epoch);  // A deselected/retired attempt is ignored.
     PipeClient::AuthCancel(_sid, id);
 }
 

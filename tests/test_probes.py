@@ -1,5 +1,15 @@
 from __future__ import annotations
 
+import json
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+import win32file
+import win32pipe
+
 from face_hello import probes
 
 
@@ -52,3 +62,38 @@ def test_service_health_rejects_malformed_responses() -> None:
         health = probes.service_health(response, "1.0.4")
         assert health.code == probes.ServiceHealthCode.BAD_RESPONSE
         assert not health.healthy
+
+
+@pytest.mark.parametrize("respond", [True, False])
+def test_pipe_transaction_has_a_deadline(monkeypatch, respond):
+    name = rf"\\.\pipe\FaceHelloTest-{uuid.uuid4().hex}"
+    monkeypatch.setattr(probes.config, "PIPE_NAME", name)
+    server = win32pipe.CreateNamedPipe(name, win32pipe.PIPE_ACCESS_DUPLEX,
+        win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE, 1, 4096, 4096, 0, None)
+    release = threading.Event()
+
+    def serve():
+        try:
+            win32pipe.ConnectNamedPipe(server, None)
+            assert json.loads(win32file.ReadFile(server, 4096)[1]) == {"cmd": "ping"}
+            if respond:
+                win32file.WriteFile(server, '{"ok":true,"text":"正常"}'.encode())
+                win32file.FlushFileBuffers(server)
+            else:
+                release.wait(2)
+        finally:
+            server.Close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        peer = pool.submit(serve)
+        try:
+            if respond:
+                assert probes.call_pipe({"cmd": "ping"}) == {"ok": True, "text": "正常"}
+            else:
+                start = time.monotonic()
+                with pytest.raises(TimeoutError):
+                    probes.call_pipe({"cmd": "ping"}, timeout_s=0.15)
+                assert 0.13 <= time.monotonic() - start < 1.5
+        finally:
+            release.set()
+        peer.result(timeout=3)

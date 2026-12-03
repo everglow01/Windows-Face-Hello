@@ -87,6 +87,7 @@ def test_pipe_error_becomes_diagnostic_item(monkeypatch) -> None:
         GENERIC_READ=1,
         GENERIC_WRITE=2,
         OPEN_EXISTING=3,
+        FILE_FLAG_OVERLAPPED=4,
         CreateFile=create_file,
     )
     monkeypatch.setitem(sys.modules, "win32file", fake_file)

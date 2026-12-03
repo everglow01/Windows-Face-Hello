@@ -138,7 +138,7 @@ def _remove_signer(root: Path, allowed_signers: tuple[str, ...]) -> None:
             marker.unlink()
 
 
-def _run(*args: str, timeout: int = _COMMAND_TIMEOUT) -> None:
+def _run(*args: str, timeout: float = _COMMAND_TIMEOUT) -> None:
     subprocess.run(args, check=True, timeout=timeout)
 
 
@@ -363,32 +363,36 @@ def _service_status() -> dict | None:
 
 
 def _stop_service(root: Path, timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
     status = _service_status()
     if status is None or status["CurrentState"] == win32service.SERVICE_STOPPED:
         return
     try:
-        _run(sys.executable, str(root / "winservice_main.py"), "stop")
+        _run(sys.executable, str(root / "winservice_main.py"), "stop",
+             timeout=max(0, deadline - time.monotonic()))
     except subprocess.CalledProcessError:
         status = _service_status()
         if status is None or status["CurrentState"] == win32service.SERVICE_STOPPED:
             return
         raise
-    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status = _service_status()
         if status is None or status["CurrentState"] == win32service.SERVICE_STOPPED:
             return
-        time.sleep(0.5)
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
     raise RuntimeError("FaceHello service did not stop during cleanup")
 
 
 def _wait_ready(version: str, timeout: float = 120) -> None:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            response = probes.call_pipe({"cmd": "ping"})
+            response = probes.call_pipe({"cmd": "ping", "include_users": False},
+                                        timeout_s=min(remaining, probes.PIPE_TIMEOUT_S))
         except Exception:  # noqa: BLE001 服务预热期间管道尚不可用或响应未完成是预期状态
             response = None
+        if time.monotonic() >= deadline:
+            break
         if response is not None:
             health = probes.service_health(response, version)
             if health.healthy:
@@ -414,7 +418,7 @@ def _wait_ready(version: str, timeout: float = 120) -> None:
                 f"(win32={status['Win32ExitCode']}, "
                 f"service={status['ServiceSpecificExitCode']})"
             )
-        time.sleep(1)
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
     raise RuntimeError("FaceHello service remained alive but did not become ready")
 
 

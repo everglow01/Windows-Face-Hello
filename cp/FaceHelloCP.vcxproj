@@ -76,6 +76,7 @@
     <ClInclude Include="CFaceProvider.h" />
     <ClInclude Include="CFaceCredential.h" />
     <ClInclude Include="PipeClient.h" />
+    <ClInclude Include="PipeTransaction.h" />
     <ClInclude Include="CredVault.h" />
     <ClInclude Include="LocalAccount.h" />
     <ClInclude Include="KerbHelpers.h" />
