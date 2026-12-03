@@ -18,13 +18,53 @@ INSTALLER = Path(__file__).resolve().parents[1] / "installer" / "FaceHello.iss"
 
 
 @pytest.fixture(scope="module")
-def installer_probe(tmp_path_factory):
+def compiler():
     compiler = os.environ.get("ISCC") or shutil.which("ISCC.exe")
     if not compiler:
         compiler = str(Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)"))
                        / "Inno Setup 6/ISCC.exe")
     if not Path(compiler).is_file():
         pytest.skip("Inno Setup compiler not installed; set ISCC to run installer regression")
+    return compiler
+
+
+def test_uninstall_preserves_untracked_files_after_upgrade(tmp_path, compiler):
+    source = INSTALLER.read_text(encoding="utf-8")
+    rules = source.split("\n[UninstallDelete]\n", 1)[1].split("\n[Code]\n", 1)[0]
+    rules = "[UninstallDelete]\n" + rules
+    rules = rules.replace("{commonappdata}", "{app}\\test-data")
+    mode = re.search(r"^UninstallLogMode=.*$", source, re.MULTILINE).group()
+    target = tmp_path / "app"
+    script = tmp_path / "probe.iss"
+    (tmp_path / "payload.txt").write_text("payload")
+    for version in (1, 2):
+        script.write_text(f"""[Setup]
+AppName=FaceHello uninstall test
+AppVersion={version}
+DefaultDirName={{tmp}}\\FaceHello-uninstall-test
+PrivilegesRequired=lowest
+CreateUninstallRegKey=no
+DisableProgramGroupPage=yes
+OutputBaseFilename=probe
+{mode if version == 2 else ""}
+[Files]
+Source: "payload.txt"; DestDir: "{{app}}"
+""" + (rules if version == 2 else '[UninstallDelete]\nType: files; Name: "{app}\\legacy-note"'),
+                          encoding="utf-8-sig")
+        subprocess.run([compiler, "/Q", f"/O{tmp_path}", str(script)], check=True, timeout=60)
+        subprocess.run([str(tmp_path / "probe.exe"), "/VERYSILENT", "/NORESTART", f"/DIR={target}"],
+                       check=True, timeout=30)
+    for name in (".installed", "legacy-note", "personal.txt"):
+        (target / name).write_text(name)
+    subprocess.run([str(target / "unins000.exe"), "/VERYSILENT", "/NORESTART"],
+                   check=True, timeout=30)
+    assert not (target / "payload.txt").exists()
+    assert not (target / ".installed").exists()
+    assert (target / "legacy-note").is_file() and (target / "personal.txt").is_file()
+
+
+@pytest.fixture(scope="module")
+def installer_probe(tmp_path_factory, compiler):
     work = tmp_path_factory.mktemp("inno")
     source = INSTALLER.read_text(encoding="utf-8")
     declarations = source[source.index("var\n  ServiceExisted:"):

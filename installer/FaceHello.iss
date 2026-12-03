@@ -37,6 +37,8 @@ DefaultDirName={autopf}\FaceHello
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 UninstallDisplayName={#MyAppName}
+; Older uninstall logs contain a recursive delete of {app}. This is a full-payload installer.
+UninstallLogMode=overwrite
 ; 自定义图标(app\assets\facehello.ico 随 app\ 打包);缺文件时 Windows 回退默认图标
 UninstallDisplayIcon={app}\app\assets\facehello.ico
 OutputDir=Output
@@ -104,10 +106,21 @@ Filename: "{#PyExe}"; Parameters: "install_maintenance.py uninstall"; WorkingDir
 Filename: "{#PyExe}"; Parameters: "uninstall_cleanup.py"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "WipeSecrets"
 
 [UninstallDelete]
-; 运行期生成的文件(.pyc、.installed、service.log、人脸库、头像)不在 [Files] 记录里,
-; Inno 默认不删 → 显式清掉,做到完全干净卸载。
-Type: filesandordirs; Name: "{commonappdata}\FaceHello"
-Type: filesandordirs; Name: "{app}"
+; Inno removes the payload it installed. Only remove known runtime files in addition.
+Type: files; Name: "{app}\.installed"
+Type: files; Name: "{commonappdata}\FaceHello\data\faces.dat"
+Type: files; Name: "{commonappdata}\FaceHello\data\faces.dat.lock"
+Type: files; Name: "{commonappdata}\FaceHello\data\service.log"
+Type: files; Name: "{commonappdata}\FaceHello\data\service.log.1"
+Type: files; Name: "{commonappdata}\FaceHello\data\service.log.2"
+Type: files; Name: "{commonappdata}\FaceHello\data\service.log.3"
+Type: files; Name: "{commonappdata}\FaceHello\lang.txt"
+Type: files; Name: "{commonappdata}\FaceHello\hotkey.txt"
+Type: files; Name: "{commonappdata}\FaceHello\unlock_start_mode.txt"
+Type: files; Name: "{commonappdata}\FaceHello\auth_scope.txt"
+Type: dirifempty; Name: "{commonappdata}\FaceHello\data"
+Type: dirifempty; Name: "{commonappdata}\FaceHello"
+Type: dirifempty; Name: "{app}"
 
 [Code]
 function OpenProcess(dwDesiredAccess: Cardinal; bInheritHandle: Boolean;
