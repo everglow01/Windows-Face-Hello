@@ -6,7 +6,9 @@ import hashlib
 import os
 import subprocess
 import sys
+import time
 import winreg
+from contextlib import closing
 from pathlib import Path
 
 import ntsecuritycon
@@ -18,7 +20,8 @@ import win32security
 import win32service
 
 from face_hello import config, probes
-from face_hello.version import display_version, get_build_info
+from face_hello.updater import default_cache_root
+from face_hello.version import display_version, get_build_info, parse_stable_version
 
 _CLSID = "{E071A7CE-5D7F-4063-9A10-AE39AEC64EE8}"
 _CP_KEY = rf"CLSID\{_CLSID}\InprocServer32"
@@ -360,8 +363,6 @@ def _service_status() -> dict | None:
 
 
 def _stop_service(root: Path, timeout: float = 30) -> None:
-    import time
-
     status = _service_status()
     if status is None or status["CurrentState"] == win32service.SERVICE_STOPPED:
         return
@@ -382,8 +383,6 @@ def _stop_service(root: Path, timeout: float = 30) -> None:
 
 
 def _wait_ready(version: str, timeout: float = 120) -> None:
-    import time
-
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -436,6 +435,38 @@ def _run_installed_acceptance(root: Path, baseline: Path) -> None:
         "--baseline",
         str(baseline),
     )
+
+
+def _purge_old_installers(version: str) -> None:
+    try:
+        current = parse_stable_version(version)
+        folders = list(default_cache_root().iterdir())
+    except (OSError, ValueError):
+        return
+    cutoff = time.time() - 30 * 86400
+    for folder in folders:
+        try:
+            if parse_stable_version(folder.name) >= current:
+                continue
+            package = folder / f"FaceHello-Setup-{folder.name}.exe"
+            # Setup runs elevated. Check and delete the same open file, even if
+            # another process changes a directory link in the per-user cache.
+            with closing(win32file.CreateFile(
+                str(package), win32con.DELETE | ntsecuritycon.FILE_READ_ATTRIBUTES,
+                win32con.FILE_SHARE_READ, None, win32con.OPEN_EXISTING,
+                win32file.FILE_FLAG_OPEN_REPARSE_POINT, None,
+            )) as handle:
+                final = win32file.GetFinalPathNameByHandle(handle, 0)
+                expected = str(package)
+                if expected.startswith("\\\\"):
+                    expected = "UNC\\" + expected[2:]
+                attrs, _, _, written, *_ = win32file.GetFileInformationByHandle(handle)
+                if (Path(final) == Path("\\\\?\\" + expected)
+                        and not attrs & win32con.FILE_ATTRIBUTE_REPARSE_POINT
+                        and written.timestamp() < cutoff):
+                    win32file.SetFileInformationByHandle(handle, win32file.FileDispositionInfo, True)
+        except (OSError, ValueError, pywintypes.error):
+            continue  # Busy, missing or unrelated files do not affect the upgrade.
 
 
 def configure(
@@ -505,6 +536,9 @@ def configure(
         except Exception:  # noqa: BLE001 保留原始升级异常
             pass
         raise
+
+    if service_command == "update" and acceptance_baseline is not None:
+        _purge_old_installers(version)
 
 
 def unregister_current() -> None:

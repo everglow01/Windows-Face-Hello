@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import time
 
 import pywintypes
 import pytest
@@ -277,11 +279,52 @@ def _configure_fixture(tmp_path, monkeypatch, *, old_cp=False):
         previous = root / "FaceHelloCP-1.0.0.dll"
         previous.write_bytes(b"old")
     monkeypatch.setattr(install_maintenance.config, "INSTALL_ROOT", root)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setattr(install_maintenance, "display_version", lambda: "1.1.0")
     monkeypatch.setattr(install_maintenance, "_registered_cp", lambda: previous)
     monkeypatch.setattr(install_maintenance, "_repair_runtime_acl", lambda: None)
     monkeypatch.setattr(install_maintenance, "_import_signer", lambda root, signers: [])
     return root, previous, new_cp
+
+
+@pytest.mark.parametrize("acceptance_ok", [True, False])
+def test_upgrade_cleans_only_expired_completed_older_installers(tmp_path, monkeypatch, acceptance_ok):
+    _configure_fixture(tmp_path, monkeypatch)
+    for name in ("_run", "_register", "_unregister", "_stop_service", "_wait_ready",
+                 "_capture_acceptance_baseline"):
+        monkeypatch.setattr(install_maintenance, name, lambda *args: None)
+
+    def accept(*args):
+        if not acceptance_ok:
+            raise RuntimeError("acceptance failed")
+    monkeypatch.setattr(install_maintenance, "_run_installed_acceptance", accept)
+    cache = tmp_path / "FaceHello" / "updates"
+    expired = time.time() - 31 * 86400
+    packages = {}
+    for version in ("1.0.0", "1.0.1", "1.1.0", "1.2.0", "notes"):
+        folder = cache / version
+        folder.mkdir(parents=True)
+        package = folder / f"FaceHello-Setup-{version}.exe"
+        package.write_bytes(b"package")
+        if version != "1.0.1":
+            os.utime(package, (expired, expired))
+        packages[version] = package
+    partial = cache / "0.9.0" / "FaceHello-Setup-0.9.0.exe.part"
+    partial.parent.mkdir()
+    state = partial.parent / "download-state.json"
+    unrelated = packages["1.0.0"].with_name("notes.txt")
+    for path in (partial, state, unrelated):
+        path.write_bytes(b"keep")
+        os.utime(path, (expired, expired))
+
+    if acceptance_ok:
+        install_maintenance.configure("update", True, tmp_path / "baseline.json")
+    else:
+        with pytest.raises(RuntimeError, match="acceptance failed"):
+            install_maintenance.configure("update", True, tmp_path / "baseline.json")
+    assert packages["1.0.0"].exists() == (not acceptance_ok)
+    assert all(p.exists() for v, p in packages.items() if v != "1.0.0")
+    assert all(p.read_bytes() == b"keep" for p in (partial, state, unrelated))
 
 
 def test_configure_acl_failure_does_not_touch_service_or_cp(tmp_path, monkeypatch):

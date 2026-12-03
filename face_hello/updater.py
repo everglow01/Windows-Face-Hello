@@ -538,16 +538,3 @@ def download_installer(
                     raise UpdateError(UpdateErrorCode.CANCELLED) from exc
                 time.sleep(min(0.1, deadline - time.monotonic()))
     raise AssertionError("unreachable")
-
-
-def purge_cache(cache_root: Path | None = None, max_age_days: int = 30) -> None:
-    root = (cache_root or default_cache_root()).resolve()
-    if not root.exists():
-        return
-    cutoff = time.time() - max_age_days * 86400
-    for child in root.iterdir():
-        if not child.is_dir():
-            continue
-        files = list(child.iterdir())
-        if files and max(path.stat().st_mtime for path in files) < cutoff:
-            shutil.rmtree(child)
