@@ -43,7 +43,7 @@ bool PipeClient::AuthStart(const std::wstring& sid, std::wstring& scanId, std::w
     try
     {
         JsonObject reply{nullptr};
-        if (!Exchange(L"{\"cmd\":\"ping\"}", reply, reason)) return false;
+        if (!Exchange(LR"({"cmd":"ping","include_users":false})", reply, reason)) return false;
         bool supported = false;
         for (const auto& capability : reply.GetNamedArray(L"capabilities"))
             if (capability.GetString() == L"account_scans") supported = true;

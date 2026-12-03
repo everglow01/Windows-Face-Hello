@@ -6,6 +6,7 @@
                                    或 {"ok": false, "reason": "..."}
         （仅开发态:绕过失败锁定,正式部署(安装态)禁用;锁屏走 auth_start/auth_poll）
 
+握手用 {"cmd": "ping", "include_users": false} 跳过人脸库读取。普通 ping 仍返回用户名。
 ping 的 capabilities 包含 account_scans 时，客户端可使用按账户扫描：
   auth_start(target_sid) → {ok, target_sid, scan_id, done: false}
   auth_poll(target_sid, scan_id) → 同一对标识、提示、done 和最终 success
@@ -310,15 +311,16 @@ def _handle(req: dict, detector: FaceDetector, store: FaceStore) -> dict:
     if cmd == "ping":
         from .version import display_version
 
-        users = list(dict.fromkeys(p.name for p in store.load().list_profiles()))
-        return {
+        response = {
             "ok": True,
             "ready": True,
-            "users": users,
             "version": display_version(),
             "protocol": 1,
             "capabilities": ["account_scans"],
         }
+        if req.get("include_users") is not False:
+            response["users"] = list(dict.fromkeys(p.name for p in store.load().list_profiles()))
+        return response
     if cmd == "authenticate":  # 同步认证:开发/自测路径,绕过失败锁定计数,故仅开发态可用
         if config.IS_INSTALLED:  # 生产态只暴露 ping + auth_start/auth_poll(后者强制锁定),收掉这个无限认证口
             _log.warning("生产态拒绝 authenticate 命令(绕过锁定的开发口已禁用)")

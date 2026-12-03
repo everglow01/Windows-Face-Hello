@@ -49,6 +49,7 @@ bool PipeClient::Call(const std::wstring& raw, std::wstring& reply)
     auto cmd = request.GetNamedString(L"cmd");
     if (cmd == L"ping")
     {
+        if (request.GetNamedBoolean(L"include_users", true)) return false;
         reply = oldService ? LR"({"ok":true})" : LR"({"ok":true,"capabilities":["account_scans"]})";
         return true;
     }

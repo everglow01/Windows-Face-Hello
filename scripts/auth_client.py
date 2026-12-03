@@ -28,7 +28,7 @@ def call(req: dict) -> dict:
 def scan_account(sid: str) -> dict:
     if not is_local_sid(sid):
         raise ValueError("请输入本机 Windows 账户 SID")
-    if "account_scans" not in call({"cmd": "ping"}).get("capabilities", []):
+    if "account_scans" not in call({"cmd": "ping", "include_users": False}).get("capabilities", []):
         raise ValueError("当前服务不支持按账户扫描")
     start = call({"cmd": "auth_start", "target_sid": sid})
     scan_id = start.get("scan_id")

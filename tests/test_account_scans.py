@@ -223,6 +223,15 @@ def test_partial_requests_never_fall_back_to_global_scan(setup_scan, cmd, fields
     assert setup_scan[1]._thread is None
 
 
+def test_handshake_skips_store_and_diagnostic_ping_keeps_users(setup_scan, monkeypatch):
+    store, _, detector = setup_scan
+    full = service._handle({"cmd": "ping"}, detector, store)
+    assert full.pop("users") == ["Home", "Other"]
+    assert "account_scans" in full["capabilities"]
+    monkeypatch.setattr(store, "load", lambda: pytest.fail("handshake read the face store"))
+    assert service._handle({"cmd": "ping", "include_users": False}, detector, store) == full
+
+
 def test_cli_verifies_selected_account(setup_scan, monkeypatch):
     store, _, detector = setup_scan
     monkeypatch.setattr(auth_client, "call", lambda req: service._handle(req, detector, store))
@@ -237,7 +246,7 @@ def test_cli_does_not_start_unscoped_scan_on_old_service(monkeypatch):
         return {"ok": True, "protocol": 1}
     monkeypatch.setattr(auth_client, "call", old_service)
     assert auth_client.main(["scan", WORK]) == 1
-    assert calls == [{"cmd": "ping"}]
+    assert calls == [{"cmd": "ping", "include_users": False}]
 
 
 def test_connected_sam_account_is_only_supported_for_independent_profile(tmp_path, monkeypatch):
