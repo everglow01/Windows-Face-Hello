@@ -390,6 +390,7 @@ _CATALOG: dict[str, dict[str, str]] = {
         # --- GUI:实时相似度直方图 ---
         "live_compare": "实时比对",
         "stop_compare": "停止比对",
+        "stopping_compare": "正在停止比对…",
         "hist_title": "实时相似度分布",
         "hist_threshold": "阈值 {thr:.2f}",
         "hist_current": "当前 {sim:.3f}",
@@ -774,6 +775,7 @@ _CATALOG: dict[str, dict[str, str]] = {
         # --- GUI: real-time similarity histogram ---
         "live_compare": "Live compare",
         "stop_compare": "Stop compare",
+        "stopping_compare": "Stopping comparison…",
         "hist_title": "Live similarity distribution",
         "hist_threshold": "Threshold {thr:.2f}",
         "hist_current": "Now {sim:.3f}",

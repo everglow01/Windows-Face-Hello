@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, QTimer, QUrl, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, QTimer, QUrl, Qt, Slot
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -993,24 +993,37 @@ class AuthTab(QWidget):
             camera_index=source,
             threshold=self.store.get_settings()["match_threshold"],
         )
-        self.monitor.preview.connect(lambda img: _show_frame(self.preview, img))
-        self.monitor.sample.connect(self.histogram.add_sample)
+        self.monitor.frame_ready.connect(self._on_monitor_frame)
         self.monitor.failed.connect(self._on_monitor_fail)
+        self.monitor.finished.connect(self._on_monitor_finished)
         self.monitor.start()
 
     def stop_monitor(self) -> None:
-        if self.monitor is None:
+        if self.monitor is None or self.monitor.stopping:
             return
         self.monitor.stop()
-        self.monitor.wait()
+        self.monitor_btn.setText(tr("stopping_compare"))
+        self.monitor_btn.setEnabled(False)
+
+    @Slot(QImage, float)
+    def _on_monitor_frame(self, image: QImage, similarity: float) -> None:
+        if self.monitor is not None and not self.monitor.stopping:
+            _show_frame(self.preview, image)
+            self.histogram.add_sample(similarity)
+
+    @Slot(str)
+    def _on_monitor_fail(self, msg: str) -> None:
+        if self.monitor is not None and not self.monitor.stopping:
+            self.instruction.setText(tr("error_fmt", msg=msg))
+
+    @Slot()
+    def _on_monitor_finished(self) -> None:
+        if self.monitor.stopping:
+            self.instruction.setText(tr("auth_idle_hint"))
         self.monitor = None
         self.monitor_btn.setText(tr("live_compare"))
         self.monitor_btn.setEnabled(True)
         self.start_btn.setEnabled(True)
-
-    def _on_monitor_fail(self, msg: str) -> None:
-        self.stop_monitor()
-        self.instruction.setText(tr("error_fmt", msg=msg))
 
 
 class SettingsTab(QWidget):

@@ -219,8 +219,7 @@ class SimilarityMonitorWorker(QThread):
     刻意不跑活体/反欺骗、不产出解锁结果——只是看相似度分布,绝不接入真实解锁。
     """
 
-    preview = Signal(QImage)          # 帧上已画人脸框 + 相似度数字
-    sample = Signal(float)            # 当前帧最佳相似度;无脸发 -1.0
+    frame_ready = Signal(QImage, float)  # 标注预览及对应的相似度；无脸为 -1.0
     failed = Signal(str)
 
     def __init__(self, detector: FaceDetector, store: FaceStore, camera_index: int | str = 0,
@@ -230,22 +229,27 @@ class SimilarityMonitorWorker(QThread):
         self.store = store
         self.camera_index = camera_index
         self.threshold = threshold  # 预览框绿/黄分界,与直方图同口径(match_threshold)
-        self._stop = False
+        self.stopping = False
 
     def stop(self) -> None:
-        self._stop = True
+        self.stopping = True
 
     def run(self) -> None:
         try:
+            if self.stopping:
+                return
             gallery = [p.embedding for p in self.store.list_profiles()]
             with Camera(self.camera_index) as cam:
-                while not self._stop:
+                while not self.stopping:
                     frame = cam.read()
+                    if self.stopping:
+                        break
                     face = self.detector.largest_face(frame)  # 比对用原始帧
+                    if self.stopping:
+                        break
                     disp = _mirror(frame)                     # 预览镜像
-                    if face is None:
-                        self.sample.emit(-1.0)
-                    else:
+                    sim = -1.0
+                    if face is not None:
                         _, sim = best_match(face.embedding, gallery)
                         color = _BOX_OK if sim >= self.threshold else _BOX_BAD
                         w = frame.shape[1]
@@ -254,8 +258,7 @@ class SimilarityMonitorWorker(QThread):
                         cv2.rectangle(disp, (x1, y1), (x2, y2), color, 2)
                         cv2.putText(disp, f"{sim:.3f}", (x1, max(y1 - 8, 14)),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-                        self.sample.emit(float(sim))
-                    self.preview.emit(bgr_to_qimage(disp))
+                    self.frame_ready.emit(bgr_to_qimage(disp), float(sim))
                     time.sleep(_FRAME_INTERVAL)
         except Exception as e:  # noqa: BLE001
             self.failed.emit(str(e))
