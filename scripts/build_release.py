@@ -4,7 +4,7 @@
 mediapipe/insightface/onnxruntime 的原生数据文件全部保留,避开冻结 hook 的坑。
 
 产出后可直接验证脱离 uv 启动:
-    build\\FaceHello\\python\\pythonw.exe -m app.main
+    .\\python\\pythonw.exe -E -s -m app.main  # 在便携包根目录运行
 
 跑法(开发机,装了 uv + VS2022 桌面 C++):
     uv run python scripts/build_release.py
@@ -280,11 +280,10 @@ def step_copy_payload(version: str, signer_certificate: Path | None = None) -> N
 def step_smoke() -> None:
     env = os.environ.copy()
     env.pop("FACEHELLO_HOME", None)
-    env["PYTHONPATH"] = str(BUILD)
     env["QT_QPA_PLATFORM"] = "offscreen"
     # 独立进程先验证服务依赖,避免 GUI 提前加载 Qt 自带的运行库而掩盖漏包。
     run(PYDIR / "python.exe", "-I", "-c", "import onnxruntime", env=env)
-    run(PYDIR / "python.exe", ROOT / "scripts" / "release_smoke.py", BUILD, env=env)
+    run(PYDIR / "python.exe", "-E", "-s", ROOT / "scripts" / "release_smoke.py", BUILD, env=env)
 
 
 def build_path_check(output: Path) -> None:
@@ -309,7 +308,7 @@ def main() -> None:
     step_copy_payload(version, signer_certificate)
     step_smoke()
     print(f"\n[OK] 便携包就绪:{BUILD}", flush=True)
-    print(r"验证启动:  build\FaceHello\python\pythonw.exe -m app.main", flush=True)
+    print(r"在便携包根目录验证启动: .\python\pythonw.exe -E -s -m app.main", flush=True)
 
 
 if __name__ == "__main__":

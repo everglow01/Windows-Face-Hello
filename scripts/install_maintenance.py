@@ -23,6 +23,8 @@ from face_hello import config, probes
 from face_hello.updater import default_cache_root
 from face_hello.version import display_version, get_build_info, parse_stable_version
 
+# Python 子进程会重新读取环境变量，必须逐次传入隔离参数。
+_PYTHON = (sys.executable, "-E", "-s")
 _CLSID = "{E071A7CE-5D7F-4063-9A10-AE39AEC64EE8}"
 _CP_KEY = rf"CLSID\{_CLSID}\InprocServer32"
 _CERT_NAME = "FaceHello-Signer.cer"
@@ -368,7 +370,7 @@ def _stop_service(root: Path, timeout: float = 30) -> None:
     if status is None or status["CurrentState"] == win32service.SERVICE_STOPPED:
         return
     try:
-        _run(sys.executable, str(root / "winservice_main.py"), "stop",
+        _run(*_PYTHON, str(root / "winservice_main.py"), "stop",
              timeout=max(0, deadline - time.monotonic()))
     except subprocess.CalledProcessError:
         status = _service_status()
@@ -424,7 +426,7 @@ def _wait_ready(version: str, timeout: float = 120) -> None:
 
 def _capture_acceptance_baseline(root: Path, baseline: Path) -> None:
     _run(
-        sys.executable,
+        *_PYTHON,
         str(root / "doctor.py"),
         "--capture-baseline",
         str(baseline),
@@ -433,7 +435,7 @@ def _capture_acceptance_baseline(root: Path, baseline: Path) -> None:
 
 def _run_installed_acceptance(root: Path, baseline: Path) -> None:
     _run(
-        sys.executable,
+        *_PYTHON,
         str(root / "doctor.py"),
         "--installed-acceptance",
         "--baseline",
@@ -500,7 +502,7 @@ def configure(
         added_trust = _import_signer(root, build_info.signer_sha256)
         service_configured = True
         _run(
-            sys.executable,
+            *_PYTHON,
             str(root / "winservice_main.py"),
             "--startup",
             "auto",
@@ -510,7 +512,7 @@ def configure(
         _register(new_cp)
         if should_start or acceptance_baseline is not None:
             service_start_attempted = True
-            _run(sys.executable, str(root / "winservice_main.py"), "start")
+            _run(*_PYTHON, str(root / "winservice_main.py"), "start")
             _wait_ready(version)
         if acceptance_baseline is not None:
             _run_installed_acceptance(root, acceptance_baseline)
@@ -532,7 +534,7 @@ def configure(
             pass
         try:
             if service_command == "install" and service_configured:
-                _run(sys.executable, str(root / "winservice_main.py"), "remove")
+                _run(*_PYTHON, str(root / "winservice_main.py"), "remove")
         except Exception:  # noqa: BLE001 继续完成 signer 回滚
             pass
         try:

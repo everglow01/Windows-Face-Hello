@@ -1,4 +1,4 @@
-"""FaceHello 认证服务的 Windows 服务封装(LocalSystem,开机自启)。
+r"""FaceHello 认证服务的 Windows 服务封装(LocalSystem,开机自启)。
 
 为什么要做成服务:冷启动登录时没有用户会话,只有常驻的 SYSTEM 服务能在
 登录/锁屏界面开摄像头、读 LSA、走命名管道(session 0 摄像头可用已在 VM 实测)。
@@ -8,7 +8,7 @@
 package=false、face_hello 没装进 venv)。本模块只定义服务类。
 
 装 / 起 / 停 / 删(需管理员;<venv> 是 .venv\Scripts\python.exe):
-  <venv> winservice_main.py install --startup auto
+  <venv> winservice_main.py --startup auto install
   <venv> winservice_main.py start | stop | remove
 管理台「服务与凭据」页就是一键调这些。
 """
@@ -88,10 +88,12 @@ class FaceHelloService(win32serviceutil.ServiceFramework):
         "RGB camera face-unlock auth service (named pipe for the credential provider)."
     )
 
-    # 用 venv 的 python 直接跑引导脚本作为服务 ImagePath,而非默认的 PythonService.exe
-    # ——后者在 SCM 上下文 import 不到本项目(face_hello 没装进 venv)。
+    # 管理台可能由 pythonw.exe 启动，安装版服务始终注册随包的 python.exe。
     _exe_name_ = sys.executable
     _exe_args_ = '-u "{}"'.format(config.ROOT / "winservice_main.py")
+    if config.IS_INSTALLED:
+        _exe_name_ = str(config.ROOT / "python" / "python.exe")
+        _exe_args_ = "-E -s " + _exe_args_
 
     def __init__(self, args):
         super().__init__(args)

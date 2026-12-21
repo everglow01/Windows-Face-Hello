@@ -175,10 +175,10 @@ def check_service_deployment() -> bool:
     expected_python = config.INSTALL_ROOT / "python" / "python.exe"
     expected_launcher = config.INSTALL_ROOT / "winservice_main.py"
     path_ok = (
-        len(args) >= 3
+        len(args) == 5
         and _same_path(args[0], expected_python)
-        and args[1] == "-u"
-        and _same_path(args[2], expected_launcher)
+        and args[1:4] == ["-E", "-s", "-u"]
+        and _same_path(args[4], expected_launcher)
     )
     recovery_ok = (
         info.recovery_actions is not None

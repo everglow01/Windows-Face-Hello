@@ -9,13 +9,77 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from scripts import build_release
 
 
 INSTALLER = Path(__file__).resolve().parents[1] / "installer" / "FaceHello.iss"
+
+
+def test_console_launchers_ignore_external_python_packages():
+    source = INSTALLER.read_text(encoding="utf-8-sig")
+    launchers = [line for line in source.splitlines() if 'Filename: "{#PyWExe}"' in line]
+    assert len(launchers) == 3
+    for launcher in launchers:
+        assert 'Parameters: "-E -s -m app.main"' in launcher
+        assert 'WorkingDir: "{app}"' in launcher
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows UAC")
+def test_console_elevation_preserves_python_flags(monkeypatch):
+    import ctypes
+
+    from app import main
+
+    execute = Mock(return_value=42)
+    monkeypatch.setattr(ctypes.windll.shell32, "ShellExecuteW", execute)
+    assert main._relaunch_elevated()
+    execute.assert_called_once_with(
+        None, "runas", sys.executable, "-E -s -m app.main", str(main.config.INSTALL_ROOT), 1
+    )
+
+
+def test_console_imports_bundled_pillow_despite_pythonpath(tmp_path):
+    # Simulate a shared Pillow installation without a compatible native extension.
+    pil = tmp_path / "PIL"
+    pil.mkdir()
+    (pil / "__init__.py").touch()
+    source = INSTALLER.read_text(encoding="utf-8-sig")
+    flags = re.search(r'Parameters: "([^"]+) -m app\.main"', source).group(1).split()
+    subprocess.run(
+        [sys.executable, *flags, "-c", "import app.main; from PIL import Image"],
+        cwd=INSTALLER.parents[1], env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        check=True, timeout=30,
+    )
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_console_service_command(monkeypatch, installed):
+    from app import main
+
+    monkeypatch.setattr(main.config, "IS_INSTALLED", installed)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(subprocess, "run", run)
+    main._run_service("start")
+    flags = ["-E", "-s"] if installed else []
+    assert run.call_args.args[0] == [
+        sys.executable, *flags, str(main.config.ROOT / "winservice_main.py"), "start",
+    ]
+
+
+def test_uninstall_scripts_ignore_external_python_packages():
+    source = INSTALLER.read_text(encoding="utf-8-sig")
+    commands = re.findall(r'Filename: "{#PyExe}"; Parameters: "([^"]+)"', source)
+    assert commands == [
+        "-E -s winservice_main.py stop",
+        "-E -s winservice_main.py remove",
+        "-E -s install_maintenance.py uninstall",
+        "-E -s uninstall_cleanup.py",
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -200,6 +264,8 @@ begin Result := True; end;
 function FakeExec(Filename, Params, WorkingDir: String; ShowCmd: Integer;
   Wait: TExecWait; var ResultCode: Integer): Boolean;
 begin
+  if Pos('-E -s install_maintenance.py configure ', Params) <> 1 then
+    RaiseException('unexpected Python command: ' + Params);
   if Scenario = 'exception' then RaiseException('injected process exception');
   ResultCode := 1;
   if (Scenario = 'success') or (Scenario = 'backup-retry') then ResultCode := 0;

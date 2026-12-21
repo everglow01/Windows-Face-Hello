@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import time
 
 import pywintypes
@@ -214,10 +215,13 @@ def test_stop_command_uses_remaining_time(tmp_path, monkeypatch):
     monkeypatch.setattr(install_maintenance, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     monkeypatch.setattr(install_maintenance, "_service_status", lambda: {"CurrentState": win32service.SERVICE_RUNNING})
     calls = []
-    monkeypatch.setattr(install_maintenance, "_run", lambda *args, timeout: calls.append(timeout))
+    monkeypatch.setattr(
+        install_maintenance, "_run", lambda *args, timeout: calls.append((args, timeout))
+    )
     with pytest.raises(RuntimeError, match="did not stop"):
         install_maintenance._stop_service(tmp_path, timeout=1)
-    assert calls == [0.75]
+    command = (sys.executable, "-E", "-s", str(tmp_path / "winservice_main.py"), "stop")
+    assert calls == [(command, 0.75)]
 
 
 def test_wait_ready_accepts_expected_pipe_response(monkeypatch):
@@ -387,37 +391,33 @@ def test_configure_runs_acceptance_after_ready(tmp_path, monkeypatch):
     root, _old_cp, _new_cp = _configure_fixture(tmp_path, monkeypatch)
     baseline = tmp_path / "doctor-baseline.json"
     events = []
-    monkeypatch.setattr(
-        install_maintenance,
-        "_capture_acceptance_baseline",
-        lambda actual_root, actual_baseline: events.append(
-            ("capture", actual_root, actual_baseline)
-        ),
-    )
-    monkeypatch.setattr(
-        install_maintenance,
-        "_run_installed_acceptance",
-        lambda actual_root, actual_baseline: events.append(
-            ("accept", actual_root, actual_baseline)
-        ),
-    )
+    monkeypatch.setattr(install_maintenance, "_run", lambda *args: events.append(args))
     monkeypatch.setattr(
         install_maintenance,
         "_wait_ready",
         lambda version: events.append(("ready", version)),
     )
     monkeypatch.setattr(install_maintenance, "_register", lambda path: None)
-    monkeypatch.setattr(install_maintenance, "_run", lambda *args: None)
 
     baseline.write_text("baseline", encoding="utf-8")
     install_maintenance.configure("update", True, baseline)
 
+    python = (sys.executable, "-E", "-s")
+    doctor = str(root / "doctor.py")
+    service = str(root / "winservice_main.py")
     assert events == [
-        ("capture", root, baseline),
+        (*python, doctor, "--capture-baseline", str(baseline)),
+        (*python, service, "--startup", "auto", "update"),
+        (*python, service, "start"),
         ("ready", "1.1.0"),
-        ("accept", root, baseline),
+        (*python, doctor, "--installed-acceptance", "--baseline", str(baseline)),
     ]
     assert not baseline.exists()
+
+
+def _service_actions(calls, root):
+    prefix = (sys.executable, "-E", "-s", str(root / "winservice_main.py"))
+    return [call[-1] for call in calls if call[:4] == prefix]
 
 
 def test_configure_temporarily_starts_service_for_acceptance(tmp_path, monkeypatch):
@@ -442,8 +442,7 @@ def test_configure_temporarily_starts_service_for_acceptance(tmp_path, monkeypat
 
     install_maintenance.configure("update", False, baseline)
 
-    service_actions = [call[-1] for call in run_calls if "winservice_main.py" in call[1]]
-    assert service_actions == ["update", "start"]
+    assert _service_actions(run_calls, root) == ["update", "start"]
     assert stopped == [root]
 
 
@@ -488,7 +487,7 @@ def test_acceptance_failure_uses_existing_cleanup(tmp_path, monkeypatch, same_ve
 def test_configure_failure_restores_cp_without_restarting_old_service(
     tmp_path, monkeypatch
 ):
-    _root, old_cp, new_cp = _configure_fixture(tmp_path, monkeypatch, old_cp=True)
+    root, old_cp, new_cp = _configure_fixture(tmp_path, monkeypatch, old_cp=True)
     cp_calls = []
     run_calls = []
     monkeypatch.setattr(
@@ -513,13 +512,12 @@ def test_configure_failure_restores_cp_without_restarting_old_service(
         install_maintenance.configure("update", True)
 
     assert cp_calls == [("reg", new_cp), ("unreg", new_cp), ("reg", old_cp)]
-    service_actions = [call[-1] for call in run_calls if "winservice_main.py" in call[1]]
-    assert service_actions == ["update", "start"]
+    assert _service_actions(run_calls, root) == ["update", "start"]
     assert ("cleanup", "stop") in run_calls
 
 
 def test_first_install_failure_removes_new_service(tmp_path, monkeypatch):
-    _root, _old_cp, new_cp = _configure_fixture(tmp_path, monkeypatch)
+    root, _old_cp, new_cp = _configure_fixture(tmp_path, monkeypatch)
     cp_calls = []
     run_calls = []
     monkeypatch.setattr(
@@ -544,6 +542,5 @@ def test_first_install_failure_removes_new_service(tmp_path, monkeypatch):
         install_maintenance.configure("install", True)
 
     assert cp_calls == [("reg", new_cp), ("unreg", new_cp)]
-    service_actions = [call[-1] for call in run_calls if "winservice_main.py" in call[1]]
-    assert service_actions == ["install", "start", "remove"]
+    assert _service_actions(run_calls, root) == ["install", "start", "remove"]
     assert ("cleanup", "stop") in run_calls

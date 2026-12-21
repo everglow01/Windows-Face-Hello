@@ -1580,7 +1580,7 @@ def _relaunch_elevated() -> bool:
     shell_execute = ctypes.windll.shell32.ShellExecuteW
     shell_execute.restype = ctypes.c_void_p
     result = shell_execute(
-        None, "runas", sys.executable, "-m app.main", str(config.INSTALL_ROOT), 1
+        None, "runas", sys.executable, "-E -s -m app.main", str(config.INSTALL_ROOT), 1
     )
     return int(result or 0) > 32
 
@@ -1589,7 +1589,8 @@ def _run_service(*args: str) -> tuple[int, str]:
     """调 `python winservice_main.py <args>`(install/start/stop/remove)。需管理员。"""
     import subprocess
 
-    cmd = [sys.executable, str(config.ROOT / "winservice_main.py"), *args]
+    flags = ["-E", "-s"] if config.IS_INSTALLED else []
+    cmd = [sys.executable, *flags, str(config.ROOT / "winservice_main.py"), *args]
     p = subprocess.run(cmd, capture_output=True, text=True)
     return p.returncode, (p.stdout + p.stderr).strip()
 

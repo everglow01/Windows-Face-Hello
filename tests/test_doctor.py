@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,7 @@ from scripts import doctor
 def installed_config(monkeypatch, tmp_path):
     from face_hello import config
 
-    root = tmp_path / "FaceHello"
+    root = tmp_path / "Face Hello"
     data = tmp_path / "ProgramData" / "data"
     root.mkdir()
     data.mkdir(parents=True)
@@ -52,52 +53,30 @@ def test_check_service_deployment_requires_running_auto_and_exact_command(
 
     python = installed_config.INSTALL_ROOT / "python" / "python.exe"
     launcher = installed_config.INSTALL_ROOT / "winservice_main.py"
-    monkeypatch.setattr(
-        probes,
-        "query_service",
-        lambda: probes.ServiceInfo(
-            status=4,
-            start_type=2,
-            account="LocalSystem",
-            image_path=f'"{python}" -u "{launcher}"',
-            recovery_actions=recovery_actions,
-            non_crash_failures=non_crash_failures,
-        ),
+    healthy = probes.ServiceInfo(
+        status=4,
+        start_type=2,
+        account="LocalSystem",
+        image_path=f'"{python}" -E -s -u "{launcher}"',
+        recovery_actions=recovery_actions,
+        non_crash_failures=non_crash_failures,
     )
-
+    info = healthy
+    monkeypatch.setattr(probes, "query_service", lambda: info)
     assert doctor.check_service_deployment() is True
+
+    info = replace(healthy, image_path=f'"{python}" -u "{launcher}"')
+    assert doctor.check_service_deployment() is False
 
     bad_recovery = dict(recovery_actions)
     bad_recovery["Actions"] = (
         (1, 60_000),
         (1, 120_000),
     )
-    monkeypatch.setattr(
-        probes,
-        "query_service",
-        lambda: probes.ServiceInfo(
-            status=4,
-            start_type=2,
-            account="LocalSystem",
-            image_path=f'"{python}" -u "{launcher}"',
-            recovery_actions=bad_recovery,
-            non_crash_failures=non_crash_failures,
-        ),
-    )
+    info = replace(healthy, recovery_actions=bad_recovery)
     assert doctor.check_service_deployment() is False
 
-    monkeypatch.setattr(
-        probes,
-        "query_service",
-        lambda: probes.ServiceInfo(
-            status=1,
-            start_type=3,
-            account="LocalSystem",
-            image_path=f'"{python}" -u "{launcher}"',
-            recovery_actions=recovery_actions,
-            non_crash_failures=non_crash_failures,
-        ),
-    )
+    info = replace(healthy, status=1, start_type=3)
     assert doctor.check_service_deployment() is False
 
 

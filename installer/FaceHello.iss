@@ -91,23 +91,23 @@ Source: "{#BuildDir}\..\FaceHelloPathCheck.exe"; Flags: dontcopy
 Source: "{#BuildDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
-Name: "{group}\FaceHello 管理台"; Filename: "{#PyWExe}"; Parameters: "-m app.main"; WorkingDir: "{app}"; IconFilename: "{app}\app\assets\facehello.ico"
+Name: "{group}\FaceHello 管理台"; Filename: "{#PyWExe}"; Parameters: "-E -s -m app.main"; WorkingDir: "{app}"; IconFilename: "{app}\app\assets\facehello.ico"
 Name: "{group}\卸载 FaceHello"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\FaceHello 管理台"; Filename: "{#PyWExe}"; Parameters: "-m app.main"; WorkingDir: "{app}"; IconFilename: "{app}\app\assets\facehello.ico"; Tasks: desktopicon
+Name: "{autodesktop}\FaceHello 管理台"; Filename: "{#PyWExe}"; Parameters: "-E -s -m app.main"; WorkingDir: "{app}"; IconFilename: "{app}\app\assets\facehello.ico"; Tasks: desktopicon
 
 [Run]
 ; configure 统一检查 ACL、服务、版本化 CP 与命名管道 readiness；非零退出码由 [Code] 阻止完成安装。
 ; 收尾页可选:立即打开管理台(管理台会按需请求 UAC 提权)
-Filename: "{#PyWExe}"; Parameters: "-m app.main"; WorkingDir: "{app}"; Description: "立即打开 FaceHello 管理台"; Flags: postinstall nowait skipifsilent runasoriginaluser; Check: CanLaunchConsole
+Filename: "{#PyWExe}"; Parameters: "-E -s -m app.main"; WorkingDir: "{app}"; Description: "立即打开 FaceHello 管理台"; Flags: postinstall nowait skipifsilent runasoriginaluser; Check: CanLaunchConsole
 
 [UninstallRun]
 ; 删文件前(此时 {app}\python 与脚本都还在):停服务 → 删服务 → 注销 CP → 清敏感数据。
 ; 每条独立 RunOnceId;失败不阻断卸载。
-Filename: "{#PyExe}"; Parameters: "winservice_main.py stop"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "StopSvc"
-Filename: "{#PyExe}"; Parameters: "winservice_main.py remove"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveSvc"
-Filename: "{#PyExe}"; Parameters: "install_maintenance.py uninstall"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "UnregCP"
+Filename: "{#PyExe}"; Parameters: "-E -s winservice_main.py stop"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "StopSvc"
+Filename: "{#PyExe}"; Parameters: "-E -s winservice_main.py remove"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveSvc"
+Filename: "{#PyExe}"; Parameters: "-E -s install_maintenance.py uninstall"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "UnregCP"
 ; 完全干净:清 LSA 登录密码 + 删人脸库(此刻 .installed 还在,清理脚本走安装态路径)
-Filename: "{#PyExe}"; Parameters: "uninstall_cleanup.py"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "WipeSecrets"
+Filename: "{#PyExe}"; Parameters: "-E -s uninstall_cleanup.py"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "WipeSecrets"
 
 [UninstallDelete]
 ; Inno removes the payload it installed. Only remove known runtime files in addition.
@@ -446,7 +446,7 @@ begin
   else
     StartValue := 'no';
   Result := Exec(ExpandConstant('{#PyExe}'),
-    'install_maintenance.py configure --service-command ' + ServiceInstallCommand('') +
+    '-E -s install_maintenance.py configure --service-command ' + ServiceInstallCommand('') +
     ' --start ' + StartValue + ' --acceptance-baseline "' + BaselinePath + '"',
     ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) and
     (ResultCode = 0);
